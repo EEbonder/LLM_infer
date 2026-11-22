@@ -1,0 +1,48 @@
+# 服务配置与 vLLM 原生参数分开。脚本根据这份配置生成 DSH 路由。
+service:
+  name: qwen38-api
+  model: models/Qwen3.8-27B-FP8
+  gpus: [0, 1]
+  state-dir: ~/.local/state/llm-infer
+  key-file: ~/.config/llm-infer/qwen-api.key
+
+engine:
+  host: 127.0.0.1
+  port: 18038
+  served-model-name: [qwen3.8-27b-fp8]
+  tensor-parallel-size: 2
+  max-model-len: 262144
+  max-num-seqs: 4
+  max-num-queued-reqs: 8
+  max-num-batched-tokens: 8192
+  # 混跑时限制长预填充分块。单请求仍使用完整的预填充批量。
+  long-prefill-token-threshold: 1664
+  gpu-memory-utilization: 0.80
+  dtype: bfloat16
+  kv-cache-dtype: auto
+  mamba-ssm-cache-dtype: float32
+  language-model-only: true
+  enable-chunked-prefill: true
+  enable-prefix-caching: true
+  # 日常使用纯解码 CUDA Graph。需要 Eager 时用 serve_qwen.sh start eager。
+  enforce-eager: false
+  compilation-config:
+    cudagraph_mode: FULL_DECODE_ONLY
+  enable-auto-tool-choice: true
+  tool-call-parser: qwen3_coder
+  reasoning-parser: qwen3
+  default-chat-template-kwargs: {enable_thinking: false}
+  override-generation-config: {max_new_tokens: 8192}
+  enable-prompt-tokens-details: true
+  enable-request-id-headers: true
+  disable-uvicorn-access-log: true
+
+dsh:
+  executable: ~/.local/bin/dsh
+  profile: dsh-tui
+  max-active-subagents: 3
+  max-depth: 1
+  worker-context: 65536
+  worker-output: 4096
+  compaction: 0.90
+  worker-compaction: 0.85

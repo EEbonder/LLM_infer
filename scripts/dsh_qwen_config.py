@@ -1,0 +1,153 @@
+"""两种 Qwen 接入共用的 DSH provider、子任务和会话摘要设置。"""
+
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+from tempfile import NamedTemporaryFile
+
+import yaml
+
+
+PRESET = "qwen-work"
+EFFORTS = {"off": None, "low": "low", "medium": "medium", "high": "xhigh"}
+
+
+class JsExpression(str):
+    """保留安装版 preset 的 Cordis 表达式。"""
+
+
+class PresetLoader(yaml.SafeLoader):
+    pass
+
+
+class PresetDumper(yaml.SafeDumper):
+    pass
+
+
+PresetLoader.add_constructor("tag:yaml.org,2002:js",
+                             lambda loader, node: JsExpression(loader.construct_scalar(node)))
+PresetDumper.add_representer(JsExpression, lambda dumper, value:
+                            dumper.represent_scalar("tag:yaml.org,2002:js", value, style="|"))
+
+
+def rows_at_all_levels(rows):
+    for row in rows:
+        yield row
+        if isinstance(row.get("config"), list):
+            yield from rows_at_all_levels(row["config"])
+
+
+def publish(path, content):
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temp:
+        temp.write(content)
+    os.replace(temp.name, path)
+
+
+def standard_preset(executable, profile):
+    find_package = """
+const { createRequire } = require('node:module');
+for (const anchor of process.argv.slice(1)) {
+    try {
+        console.log(createRequire(anchor).resolve('@deepseek-ai/dsh-agent-presets/package.json'));
+        process.exit(0);
+    } catch (error) {
+        if (error.code !== 'MODULE_NOT_FOUND') throw error;
+    }
+}
+process.exit(1);
+"""
+    home = Path(os.getenv("DSH_HOME") or Path.home() / ".dsh").resolve()
+    profile_manifest = home / "profiles" / profile / "package.json"
+    resolved = subprocess.run(
+        ["node", "-e", find_package, str(Path(executable).resolve()), str(profile_manifest)],
+        text=True, encoding="utf-8", capture_output=True,
+    )
+    if resolved.returncode:
+        raise ValueError("找不到本机 DSH 的标准 Agent preset，请检查 dsh 和 dsh-tui profile")
+    manifest = resolved.stdout.strip()
+    return Path(manifest).parent / "presets/standard/agent.cordis.yml"
+
+
+def make_work_preset(options, runtime, model, main, worker, limits, preset):
+    source = standard_preset(options["executable"], options.get("profile", "dsh-tui"))
+    rows = yaml.load(source.read_text(encoding="utf-8"), Loader=PresetLoader)
+    entries = {row["id"]: row for row in rows_at_all_levels(rows) if "id" in row}
+    large = {
+        "id": "tool-subagent-large",
+        "name": "@deepseek-ai/dsh-tool-subagent",
+        "config": {"provider": "spawn", "toolName": "subagent_large", "backgroundMode": "continuable"},
+    }
+    entries["delegation"]["config"].append(large)
+    for row, route in ((entries["tool-subagent"], worker), (large, main),
+                       (entries["tool-subagent-fork"], main)):
+        row["config"].update({
+            "maxDepth": options["max-depth"],
+            "modelSelectionSettings": False,
+            "agentOptions": {"provider": route, "model": model, "maxTokens": limits[route][1]},
+        })
+    entries["tool-subagent-fork"]["config"]["backgroundMode"] = "one-shot"
+    entries["tool-subagent"]["config"]["persona"] = (
+        "完成父级交给你的任务。只汇报结论、证据文件和测试结果。"
+        "详细日志可通过工作目录中的文件路径引用。"
+    )
+    entries["compaction-basic"]["config"] = {"modelPolicies": [
+        {"provider": route, "model": model, "thresholdRatio": ratio,
+         "summarizationProvider": route, "summarizationModel": model}
+        for route, (_, _, ratio) in limits.items()
+    ]}
+    composition = yaml.dump(rows, Dumper=PresetDumper, sort_keys=False, allow_unicode=True)
+    digest = hashlib.sha256(composition.encode()).hexdigest()[:12]
+    root = runtime / f"presets-{digest}"
+    publish(root / preset / "agent.cordis.yml", composition)
+    title = "Qwen 工作" if preset == PRESET else "远程 Qwen 工作"
+    publish(root / preset / "preset.yml", f"name: {title}\ndescription: Qwen 多 Agent 工作配置\n")
+    return root
+
+
+def render_connection(options, runtime, model, url, context, tokens, key_env, patch=None, preset=PRESET):
+    if patch is None:
+        patch = [{"id": id, "config": {}} for id in
+                 ("llm-pi-ai", "agent-default-model", "dsh-tui", "dsh-tui-agent-presets")]
+        patch.append({"insert": [{"id": "qwen-subagent-guard"}]})
+    entries = {item["id"]: item for row in patch for item in row.get("insert", [row])}
+    main = options.get("provider", "qwen-local")
+    worker = main + "-worker"
+    limits = {
+        main: (context, tokens, options["compaction"]),
+        worker: (options["worker-context"], options["worker-output"], options["worker-compaction"]),
+    }
+    providers = entries["llm-pi-ai"]["config"].setdefault("providers", {})
+    for route, (window, output, _) in limits.items():
+        providers[route] = {
+            "displayName": options.get("display-name", "Qwen 本地 256K") if route == main else "Qwen 子任务",
+            "api": "openai-completions", "baseURL": url, "apiKeyEnv": key_env,
+            "streamIdleTimeoutMs": 300_000, "timeoutMs": 900_000, "reasoning": "off",
+            "retryPolicy": {"mode": "normal", "maxRetries": 1},
+            "compat": {
+                "supportsDeveloperRole": False, "supportsStore": False, "maxTokensField": "max_tokens",
+                "thinkingFormat": "chat-template",
+                "chatTemplateKwargs": {"enable_thinking": {"$var": "thinking.enabled"},
+                                       "reasoning_effort": {"$var": "thinking.effort", "omitWhenOff": True},
+                                       "preserve_thinking": True},
+            },
+            "models": [{"id": model, "contextWindow": window, "maxTokens": output,
+                        "reasoningEfforts": EFFORTS, "input": ["text"]}],
+        }
+    entries["agent-default-model"]["config"] = {"provider": main, "model": model}
+    entries["dsh-tui"]["config"] = {"provider": main, "model": model, "effort": "off", "preset": preset}
+    preset_root = make_work_preset(options, runtime, model, main, worker, limits, preset)
+    entries["dsh-tui-agent-presets"]["config"] = {
+        "default": preset, "roots": [{"path": str(preset_root), "trust": "system"}],
+    }
+    guard = entries["qwen-subagent-guard"]
+    guard["name"] = Path(__file__).resolve().with_name("dsh_qwen_limits.mjs").as_uri()
+    guard["config"] = {
+        "maxActiveSubagents": options["max-active-subagents"], "maxDepth": options["max-depth"],
+        "routes": [{"provider": route, "model": model} for route in limits],
+        "label": options.get("display-name", "Qwen 本地 256K"),
+    }
+    return yaml.safe_dump(patch, sort_keys=False, allow_unicode=True)

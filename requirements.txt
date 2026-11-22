@@ -1,0 +1,8 @@
+# 记录当前 infer 环境。PyTorch 使用服务器已有的 CUDA 13.0 构建。
+vllm==0.34.0
+torch==2.14.0
+transformers==5.22.2
+PyYAML==6.0.3
+httpx==0.28.1
+starlette==1.10.0
+uvicorn==0.54.0

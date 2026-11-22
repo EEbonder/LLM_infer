@@ -1,0 +1,26 @@
+# 调研配置。需要单独验证容量、精度和延迟。
+service:
+  name: qwen38-1m
+  gpus: [0, 1, 2, 3]
+engine:
+  port: 18039
+  served-model-name: [qwen3.8-27b-fp8-1m]
+  tensor-parallel-size: 4
+  max-model-len: 1000000
+  max-num-seqs: 1
+  max-num-queued-reqs: 2
+  hf-overrides:
+    text_config:
+      rope_parameters:
+        rope_type: yarn
+        original_max_position_embeddings: 262144
+        factor: 4.0
+        rope_theta: 10000000
+        partial_rotary_factor: 0.25
+        mrope_interleaved: true
+        mrope_section: [11, 11, 10]
+engine-env:
+  VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+dsh:
+  provider: qwen-local-1m
+  display-name: Qwen 本地 1M 实验

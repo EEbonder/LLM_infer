@@ -1,0 +1,300 @@
+# Qwen3.8-27B-FP8 本地工作后端
+
+两种入口都服务 `qwen3.8-27b-fp8`，模型总窗口为 262144 tokens。服务器启动脚本使用现有
+Conda `infer` 环境。以下地址是各自服务的默认 Base URL。
+
+| 使用场景 | 地址 | 默认 GPU | 从哪里开始 |
+| --- | --- | --- | --- |
+| 在 A100 服务器上运行 DSH | `http://127.0.0.1:18038/v1` | 0、1 | [日常使用](#日常使用) |
+| 多人共享，在 Windows 上运行 DSH | `http://127.0.0.1:18050/v1` | 2、3 和 4、5 | [启动共享网关](#课题组共享服务) · [Windows 接入](#windows-接入) |
+
+## 日常使用
+
+在服务器上启动单用户服务。默认模式是 `CUDA Graph (FULL_DECODE_ONLY)`。
+
+```bash
+cd /mnt/data2/yxj/LLM_infer
+./scripts/serve_qwen.sh start
+./scripts/serve_qwen.sh status
+```
+
+`status` 显示「启动中」时，稍后再查。看到「就绪」和 `262144 tokens` 后，进入实际项目目录。
+用 `/model` 选「Qwen 本地 256K」，状态栏应显示 `qwen3.8-27b-fp8` 和「Qwen 工作」。
+需要在线 DeepSeek 时也在 `/model` 切换。首次引导可按 Esc 跳到会话。
+
+```bash
+cd /path/to/your/project
+/mnt/data2/yxj/LLM_infer/scripts/dsh_qwen.sh
+```
+
+用完后在项目根目录执行 `./scripts/serve_qwen.sh stop` 释放 GPU。服务由 tmux 托管，
+退出 DSH 或断开 SSH 后仍保持运行。
+
+### 切换 CUDA Graph 和 Eager
+
+| 操作 | 项目根目录命令 |
+| --- | --- |
+| 已停服，直接启动 Eager | `./scripts/serve_qwen.sh start eager` |
+| 运行中切到 Eager | `./scripts/serve_qwen.sh restart eager` |
+| 运行中切回 CUDA Graph | `./scripts/serve_qwen.sh restart graph` |
+| 查看模型、窗口和模式 | `./scripts/serve_qwen.sh status` |
+| 检查 API 是否就绪 | `./scripts/serve_qwen.sh health` |
+| 查看日志或 GPU | `./scripts/serve_qwen.sh logs -f` 或 `./scripts/serve_qwen.sh gpu` |
+
+重启前等当前生成与子任务结束，切换后检查 `status`。原会话可通过同一端口继续提问。
+需要换卡时，主配置中的 `service.gpus` 张数应与 `tensor-parallel-size` 一致。
+[vllm.yaml](configs/vllm.yaml) · [本地 DSH 补丁](configs/dsh-qwen.patch.yml)
+
+## 课题组共享服务
+
+管理员在服务器上启动两副本网关。`start` 等实例就绪。为每个用户单独签发密钥，
+`keys add` 只在签发时显示密钥。使用课题组认可的私密渠道转交。
+
+```bash
+cd /mnt/data2/yxj/LLM_infer
+./scripts/serve_cluster.sh start
+./scripts/serve_cluster.sh status
+./scripts/serve_cluster.sh keys add student-a
+```
+
+每副本有 4 条执行席位，个人默认最多 3 条在途，网关合计最多 18 条在途，均含等待中的请求。
+如需给另一个账号较低上限，可用 `keys add student-b --parallel 2`。
+
+| 操作 | 项目根目录命令 |
+| --- | --- |
+| 查看队列、就绪实例及卡号 | `./scripts/serve_cluster.sh status` |
+| 获取分流和限流计数 | `./scripts/serve_cluster.sh status --json` |
+| 查看显存和利用率 | `./scripts/serve_cluster.sh gpu` |
+| 查看网关或实例日志 | `./scripts/serve_cluster.sh logs -f` 或 `./scripts/serve_cluster.sh logs node-0 -f` |
+| 查看账号和用量 | `./scripts/serve_cluster.sh keys list` 或 `./scripts/serve_cluster.sh usage student-a` |
+| 禁用和启用个人密钥 | `./scripts/serve_cluster.sh keys disable student-a` 或 `./scripts/serve_cluster.sh keys enable student-a` |
+| 轮换并显示新密钥 | `./scripts/serve_cluster.sh keys rotate student-a` |
+| 停止共享网关和实例 | `./scripts/serve_cluster.sh stop` |
+
+禁用或轮换立即影响新请求，已排队的请求在取得席位时重新校验，已经开始的生成按原超时收尾。
+SQLite 保存密钥散列与发放账号的汇总计数。常规日志仅用来观察运行状态，流式取消的用量按已收到的
+usage 统计。会话优先复用原实例，拥堵时允许回退，前缀缓存按用户隔离。
+
+更换拓扑前用 `status` 确认执行与排队均为 0，再执行 `stop`，例如改用 `start tp2x3`。
+可选 `tp2x1`、`tp2x2`、`tp2x3`、`tp2x4` 和 `tp4x2`。两个八卡拓扑需要 GPU 0、1，
+它们也是单用户服务的默认卡。直接执行 `start` 使用默认两副本。共享服务由 tmux 托管。
+[cluster.yaml](configs/cluster.yaml) · [共享拓扑实测](docs/experiments.md#共享拓扑与短输出)
+
+## Windows 接入
+
+DSH 在 Windows 项目目录中读取、修改文件并调用本机 Shell，模型推理在 A100 上完成。
+推理会发送所需消息、工具定义、选中的文件内容或工具结果。每位组员使用自己的 VPN、SSH 权限和个人密钥。
+
+### 打开 SSH 隧道
+
+通过 iNode 连接校园 VPN 后，在 PowerShell 中使用平时登录 A100 的 SSH 别名或 `用户@主机`，
+沿用已有跳板机、端口和身份文件配置。
+
+```powershell
+$SshTarget = '你的A100-SSH别名'
+ssh.exe -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 127.0.0.1:18050:127.0.0.1:18050 $SshTarget
+```
+
+保持隧道窗口开启。左边的 `18050` 是 Windows 端口。若本地端口已占用，可把左边改为
+`28050`，并在以下命令中使用 `http://127.0.0.1:28050/v1`。右边的 `18050` 对应服务器网关。
+
+### 安装并启动本机 DSH
+
+本机需要 `dsh`、`dsh-tui` profile、Node.js 和 Python 3。服务器验收版本是 DSH `0.1.5-rc.1`
+和 TUI `0.14.0`。可用 `dsh --version` 和 `node --version` 核对，TUI 版本见状态栏。
+一次性复制启动文件并安装 PyYAML。
+
+```powershell
+$SshTarget = '你的A100-SSH别名'
+$ServerProject = '/mnt/data2/yxj/LLM_infer'
+$QwenTools = Join-Path $HOME 'qwen-remote'
+New-Item -ItemType Directory -Force -Path $QwenTools | Out-Null
+foreach ($File in 'dsh_qwen_remote.py', 'dsh_qwen_config.py', 'dsh_qwen_limits.mjs') {
+    scp.exe ('{0}:{1}/scripts/{2}' -f $SshTarget, $ServerProject, $File) $QwenTools
+}
+py -3 -m pip install PyYAML
+```
+
+另开 PowerShell，在要工作的 Windows 项目目录启动。密钥交互输入时终端不回显，也可从
+当前进程的 `QWEN_REMOTE_API_KEY` 读取。若本机的 Python 命令是 `python`，请用它代替 `py -3`。
+
+```powershell
+$QwenTools = Join-Path $HOME 'qwen-remote'
+Set-Location 'C:\path\to\your\project'
+py -3 "$QwenTools\dsh_qwen_remote.py" --base-url 'http://127.0.0.1:18050/v1'
+```
+
+运行 `/model`，选「Qwen 远程 256K」。状态栏应显示模型 ID 和「远程 Qwen 工作」。
+远程 provider 为 `qwen-remote`，协议为 `openai-completions`。原有线上 DeepSeek 可通过模型菜单切换，
+切换前按工作区内容决定是否开新会话。直接运行 `dsh-tui` 会读取原启动配置。启动器支持
+`--dump-config` 查看叠加后的配置，也支持用 `--dsh` 指定本机 DSH 入口。
+
+### 检查 API 或流式输出
+
+在隧道开启时，用 PowerShell 确认 `/models` 返回 `qwen3.8-27b-fp8` 和 `max_model_len: 262144`，
+再发一条短请求。可用错误密钥确认 HTTP 401。仅检查非流式时，用完执行 `Remove-Variable Key, Headers`。
+
+```powershell
+$Base = 'http://127.0.0.1:18050/v1'
+$Key = [Net.NetworkCredential]::new('', (Read-Host '个人 Qwen API Key' -AsSecureString)).Password
+$Headers = @{ Authorization = "Bearer $Key" }
+Invoke-RestMethod -Uri "$Base/models" -Headers $Headers | ConvertTo-Json -Depth 6
+$Body = @{
+    model = 'qwen3.8-27b-fp8'
+    messages = @(@{ role = 'user'; content = '请回复 VPN 隧道连通' })
+    max_tokens = 64
+    chat_template_kwargs = @{ enable_thinking = $false }
+} | ConvertTo-Json -Depth 8 -Compress
+$Reply = Invoke-RestMethod -Uri "$Base/chat/completions" -Headers $Headers -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($Body))
+$Reply.choices[0].message.content
+```
+
+<details>
+<summary>在同一窗口观察 SSE 的 data 帧和 [DONE]</summary>
+
+```powershell
+Add-Type -AssemblyName System.Net.Http
+$Handler = [Net.Http.HttpClientHandler]::new()
+$Handler.UseProxy = $false
+$Http = [Net.Http.HttpClient]::new($Handler)
+$Http.DefaultRequestHeaders.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $Key)
+$StreamBody = $Body | ConvertFrom-Json
+$StreamBody | Add-Member -NotePropertyName stream -NotePropertyValue $true
+$Req = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Post, "$Base/chat/completions")
+$Req.Content = [Net.Http.StringContent]::new(($StreamBody | ConvertTo-Json -Depth 8 -Compress), [Text.Encoding]::UTF8, 'application/json')
+try {
+    $Res = $Http.SendAsync($Req, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+    try {
+        $null = $Res.EnsureSuccessStatusCode()
+        $Reader = [IO.StreamReader]::new($Res.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
+        try {
+            while ($null -ne ($Line = $Reader.ReadLine())) { if ($Line) { $Line } }
+        } finally { $Reader.Dispose() }
+    } finally { $Res.Dispose() }
+} finally {
+    $Req.Dispose()
+    $Http.Dispose()
+    Remove-Variable Key, Headers
+}
+```
+
+</details>
+
+### 在 Windows 临时项目验收
+
+把下面的测试放在临时目录。先让 DSH 并行派两个普通子 Agent，分别读取实现与测试。
+主 Agent 运行 `py -3 -B -m unittest -v`，仅修改 `billing.py`，重跑测试并在同一会话总结。
+可再用四档 `/effort` 问同一道小题，并测试取消一个子任务后另一个仍能返回。
+
+<details>
+<summary>生成预设了减法问题的测试项目</summary>
+
+```powershell
+$QwenTools = Join-Path $HOME 'qwen-remote'
+$Demo = Join-Path ([IO.Path]::GetTempPath()) ('qwen-dsh-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $Demo | Out-Null
+Set-Location $Demo
+@'
+def discounted(cents, off):
+    return cents + off
+'@ | Set-Content -Encoding Ascii .\billing.py
+@'
+import unittest
+from billing import discounted
+
+class BillingTest(unittest.TestCase):
+    def test_discount(self):
+        self.assertEqual(discounted(500, 50), 450)
+'@ | Set-Content -Encoding Ascii .\test_billing.py
+py -3 "$QwenTools\dsh_qwen_remote.py" --base-url 'http://127.0.0.1:18050/v1'
+```
+
+</details>
+
+### 校园 VPN 私网直连
+
+当前入口是 VPN 上的 SSH 隧道。若学校提供获批的私网 HTTPS API，连 iNode 后可用
+`Test-NetConnection -ComputerName '获批的校园私网主机名或IP' -Port 443` 检查，
+再换成其 HTTPS Base URL 验收。服务器网关绑定 `127.0.0.1:18050`，探测私网地址
+`192.168.2.187:18050` 无法判断 VPN 是否拦截端口。获批的反代可按需发布
+`GET /v1/models`、`POST /v1/chat/completions` 和 `POST /v1/responses`，
+保留 Authorization、关闭 SSE 缓冲，并采用学校要求的 TLS、访问控制和流式超时。
+[网络验收记录](docs/experiments.md#网络与客户端验收)
+
+## 让 DSH 并行工作
+
+本地与远程工作 preset 沿用 DSH 的文件工具、Shell 和审批。窗口包括系统提示、工具、
+历史与输出。两种主路由和子任务的预算如下。
+
+| 用途 | 本地或远程路由 | DSH 窗口 | 每次输出上限 |
+| --- | --- | ---: | ---: |
+| 主 Agent | `qwen-local` / `qwen-remote` | 262144 | 8192 |
+| 普通 Spawn | `subagent` | 65536 | 4096 |
+| 大型独立任务 | `subagent_large` | 262144 | 8192 |
+| 继承已完成的父历史 | `subagent_fork` | 262144 | 8192 |
+
+本地 preset 最多 3 个活动子 Agent，远程最多 2 个，嵌套深度均为 1。达到上限时，等当前子任务结束后再派。
+单用户服务有 4 条执行席位、8 条在途席位。Fork 继承已完成的父历史，适合依赖前文的子任务。
+例如「请并行检查调用链和测试，各自返回结论和文件路径，由主 Agent 汇总」。
+普通子任务用 `interrupt_agent` 中止，一次性后台 Fork 用 `job_kill`。
+主路由与普通子任务在窗口约 90% 与 85% 开始压缩，可用 `/tokens` 查看。
+
+`/effort off` 关闭显式思考，Low、Medium、High 分别映射 `low`、`medium`、`xhigh`。
+上下文大时，同一实例上的冷长预填充会让短任务变慢。高峰时可以把长任务错开发出。
+
+## 可选 Codex CLI 接入
+
+服务器回环测试用 Codex CLI `0.166.0` 完成了临时文件读取与 Shell 工具回传。
+复制以下配置到 Windows 用户目录的 `.codex/qwen-remote.config.toml`，使用自定义 Codex 配置目录时放到该目录。
+该 profile 使用无状态 Responses 和普通客户端工具。
+[配置字段参考](https://learn.chatgpt.com/docs/config-file/config-reference)
+
+<details>
+<summary>查看 Codex profile 和启动命令</summary>
+
+```toml
+model = "qwen3.8-27b-fp8"
+model_provider = "qwen-remote"
+model_context_window = 262144
+model_auto_compact_token_limit = 235929
+model_reasoning_effort = "low"
+web_search = "disabled"
+
+[model_providers.qwen-remote]
+name = "Remote Qwen"
+base_url = "http://127.0.0.1:18050/v1"
+env_key = "QWEN_REMOTE_API_KEY"
+wire_api = "responses"
+
+[features]
+apps = false
+plugins = false
+multi_agent = false
+image_generation = false
+```
+
+保持隧道开启，在本机项目目录启动。
+
+```powershell
+$env:QWEN_REMOTE_API_KEY = [Net.NetworkCredential]::new('', (Read-Host '个人 Qwen API Key' -AsSecureString)).Password
+try { codex --profile qwen-remote } finally { Remove-Item Env:QWEN_REMOTE_API_KEY }
+```
+
+</details>
+
+## 故障排查
+
+| 现象 | 检查 |
+| --- | --- |
+| 连接失败或超时 | 先核对 iNode、SSH 隧道、本地 Base URL 与服务器 `status`。共享网关可用 `logs -f` 看错误。 |
+| HTTP 401 | 共享网关检查个人密钥是否启用或已轮换。直连单用户服务检查 `~/.config/llm-infer/qwen-api.key`，文件权限为 `0600`。 |
+| HTTP 429 | 个人在途席位已满，等请求结束或取消闲置子任务。 |
+| HTTP 503 | 单用户服务检查在途上限。共享网关用 `status --json` 检查总在途、45 秒排队时限和实例健康。 |
+| HTTP 504 或流内超时 | 推理超过等待上限，检查可用实例和请求上下文。 |
+| HTTP 400 超窗口 | 给生成预留空间，或在 DSH 用 `/compact` 摘要会话。主路由应显示 262144 tokens。 |
+| GPU 忙或端口冲突 | 按 `start` 提示，用 `gpu`、`status` 核对所选 GPU 和现有服务。 |
+
+## 实验与基准
+
+[实验总报告](docs/experiments.md) 汇总 256K 验收、Graph 与 MTP、共享拓扑、长输出、DSH 回归、
+实机验收状态和复现实验的命令。[配置归档](configs/archive/README.md) 提供各实验参数和启动方式。

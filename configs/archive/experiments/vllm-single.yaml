@@ -1,0 +1,4 @@
+# 单请求验收，同一模型、同一服务名。停服后用 --overlay 选择。
+engine:
+  max-num-seqs: 1
+  max-num-queued-reqs: 2

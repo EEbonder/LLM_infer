@@ -1,0 +1,226 @@
+# K 以 1024 计。target 是任务的实际生成目标，budget 是请求总输出上限。
+tasks:
+  script8:
+    input: 8192
+    target: 2048
+    budget: 4096
+    functions: [load_records, normalize_path, deduplicate, plan_moves, render_report, main, test_invalid_path, test_deduplicate]
+    sections: [Design, Usage, Regression cases, Test fixtures]
+    instructions: |
+      Deliver a complete standalone Python CLI called inventory.py for a research file manifest.
+      Define a typed record, parse CSV with row-specific diagnostics, normalize relative paths with
+      Unicode NFC, detect duplicate logical paths and hashes, and build a dry-run move plan without
+      changing files. Define the six named public functions from the checklist. Support CSV and JSON
+      reports, argparse, and a proper main guard. Provide a second complete Python unittest module
+      with at least 16 executable tests for malformed CSV, invalid paths, Unicode equivalence,
+      path aliases, conflicting duplicates, hashes, stable ordering, dry-run output, argument
+      validation and a complete end-to-end example. Include the two named test functions and their
+      fixtures. Explain six examples of good and bad rows with expected output. Aim for 260–330
+      substantive lines across both files and usage examples.
+  inventory32: &inventory32
+    input: 32768
+    target: 4096
+    budget: 5120
+    sections: [Inventory, Provenance, Duplicates, Naming, Privacy, Archive Plan, Rollback, Validation, Runbook, Open Decisions]
+    instructions: |
+      Write a lab file-organization and migration report for reviewers working from the archive.
+      For each checklist section give several concrete findings, applicable cases, a decision,
+      a manual verification procedure, and a measurable acceptance condition. Include a collision
+      table, an example directory tree and a dated rollback checklist. Discuss data ownership,
+      private annotations, same-name files and incompatible schema versions. Aim for at least
+      2,800 words of useful, non-repeated analysis when the budget permits.
+  inventory32-normal:
+    <<: *inventory32
+    budget: 4096
+    instructions: |
+      Write an actionable lab file-organization report for a meeting handout. Cover all ten
+      checklist sections. For each, provide a concise decision, concrete example from the archive,
+      and validation steps. Include one directory layout, a collision decision table and a rollback
+      sequence. Allocate roughly 150–200 words to each section so all sections fit in one delivery.
+  inventory32-with-audit:
+    input: 32768
+    target: 3072
+    budget: 4096
+    functions: [load_inventory, choose_action, write_decisions, test_conflicting_hash, test_missing_consent]
+    sections: [Inventory Decisions, Operator Runbook, Correctness Checks]
+    instructions: |
+      Write an audit handout for maintainers and include the full implementation of a decision
+      validator in a Python block. It reads CSV items with ownership consent, checksum and
+      collision fields, emits one ordered decision per item using deterministic tie breaks, and
+      writes a dry-run report. Include the named functions, error diagnostics, an argparse
+      entry point, and a second Python block with at least twelve runnable unittest cases
+      including the two named tests. Use examples from the archive's cases. Give table-driven
+      operating steps, three broken-input examples and recovery advice. Keep the core
+      implementation and tests complete. Aim for 230–300 useful lines across code, tests and runbook.
+  modules64:
+    input: 65536
+    target: 8192
+    budget: 8192
+    functions: [read_manifest, normalize_entry, find_duplicates, resolve_conflicts, make_plan, write_audit, build_parser, test_round_trip]
+    sections: [File Layout, Integration, Regression Matrix]
+    instructions: |
+      Deliver complete source for a multi-module research dataset inventory and archive migration
+      package. Provide separately fenced files for models.py, read_manifest.py, normalize.py,
+      reconcile.py, planner.py, audit.py, cli.py, and tests/test_workflow.py. Use only the standard
+      library. Include CSV and JSONL ingestion, strict path validation, deterministic tie breaks,
+      plan serialization, apply/rollback audit records, CLI and at least twelve executable unittest
+      cases spanning negative paths and fixtures. Include each named public function and the
+      checklist sections. Give all source directly, without ellipses or delegated files.
+      Aim for about 600 substantive lines across the eight files.
+  audit128:
+    input: 131072
+    target: 8192
+    budget: 8192
+    sections: [Call Graph, Input Contract, Reconciliation, Conflict Handling, State Changes, Data Integrity, Security Boundaries, Failure Matrix, Test Plan, Rollout]
+    instructions: |
+      Produce an implementable code audit for the research archive and record-rule corpus. Trace
+      how CLI ingestion, normalization, deduplication, path planning and audit replay should fit
+      together. For each checklist section contrast several plausible failure modes with specific
+      examples, proposed invariants, verification steps, and remediation. Use example records from
+      across the archive and distinguish supplied facts from assumptions. For the failure matrix
+      include at least 24 distinct crash, corrupt input or validation cases and the retained state
+      after each. For the test plan specify fixtures, assertions and a way to detect regressions.
+      Aim for 5,000–6,000 words of substantive analysis where the budget permits.
+  synthesis192: &synthesis192
+    input: 196608
+    target: 16384
+    budget: 16384
+    sections: [Inventory, Classification, Schema, Data Flow, Case Audit, Integrity, Retention, Privacy, Migration, Verification, Failure Recovery, Governance]
+    instructions: |
+      Produce an exhaustive but usable technical synthesis for the lab archive. Cover the whole
+      archive, include the exact acceptance codes, and address each of the twelve checklist
+      sections. Include at least 36 distinct cases spanning deterministic identifiers, bad path
+      components, conflict resolution, untrusted manifests, missing metadata, environment
+      reproducibility, dataset provenance, and comparison of historical versions. For each case
+      give scope, evidence, business impact, proposed change, rollout/recovery and a runnable
+      test idea. Include a detailed runbook with independently verifiable decision tables, rollback
+      steps, sampling formulas and owners. Aim for about 11,000 words of substantive content where
+      the budget permits. Vary cases and avoid restating the same advice.
+  handover240: &handover240
+    input: 245760
+    target: 12288
+    budget: 16384
+    sections: [Summary, Critical Records, Call Chains, Storage Plan, Decisions, Test Cases, Monitoring, Rollback, Handover]
+    instructions: |
+      Write a detailed engineering handover for a multi-cohort lab archive. Reconcile evidence at
+      the beginning, middle and end, then produce separate design, migration, test and operations
+      work packages in the checklist order. Include explicit contracts for inputs and outputs,
+      example file trees, 30 non-repeated test cases with expected results, recovery checkpoints,
+      and time estimates. Aim for 9,000 words or the maximum useful write-up within budget.
+  synthesis192-ledger: &synthesis192ledger
+    <<: *synthesis192
+    decision_cases: 112
+    instructions: |
+      Audit every one of the 112 selected migration tickets using the supplied decision contract.
+      For each ticket, preserve the exact ID and decision line, then specify the relevant filing
+      step for its operation, one conditions-based verification, an expected outcome, and the
+      retained state on a partial failure. Do not combine tickets. After the ledger, complete all
+      twelve checklist sections with conclusions grounded in the results.
+  synthesis192-extended:
+    <<: *synthesis192ledger
+    decision_cases: 224
+    instructions: |
+      Produce the complete decision ledger for all 224 selected migration tickets. Each ticket
+      must have its own decision line and a short but specific action plan containing the
+      operation, quantity, relevant safety or consent check, expected outcome and what will
+      remain if the operator has to retry. Cover the tickets in order without skipping or merging.
+      Finish by synthesizing the ledger results in the twelve requested handover sections.
+  handover240-ledger:
+    <<: *handover240
+    decision_cases: 64
+    instructions: |
+      Prepare a migration handover and operational decision ledger. Process all 64 selected
+      tickets, listing the exact ID and decision line, then the next manual action, recovery
+      boundary and one acceptance test specific to the ticket. Do not combine tickets or replace
+      the ledger with a generic checklist. Finish with the handover sections.
+  handover240-detailed:
+    <<: *handover240
+    decision_cases: 128
+    instructions: |
+      Deliver a handover audit addressing all 128 real fixture tickets and the listed handover
+      sections. Write each decision on its own line in the requested exact format. Give each
+      ticket a concrete operation, confirmation check, safe retry and retained result, and
+      retain its cohort and file count. Cover every ticket. Include distinct behavior for
+      initially rejected tickets, repeated retries, and partial processing of a cohort.
+
+scenarios:
+  script8:
+    jobs: [script8]
+    deadline: 150
+  inventory32:
+    jobs: [inventory32]
+    deadline: 200
+  modules64:
+    jobs: [modules64]
+    deadline: 270
+  audit128:
+    jobs: [audit128]
+    deadline: 290
+  synthesis192:
+    jobs: [synthesis192]
+    deadline: 430
+  handover240:
+    jobs: [handover240]
+    deadline: 440
+  synthesis192-ledger:
+    jobs: [synthesis192-ledger]
+    deadline: 440
+  synthesis192-extended:
+    jobs: [synthesis192-extended]
+    deadline: 440
+  handover240-ledger:
+    jobs: [handover240-ledger]
+    deadline: 440
+  handover240-detailed:
+    jobs: [handover240-detailed]
+    deadline: 440
+  capacity240:
+    jobs: [handover240]
+    force_output: true
+    deadline: 440
+  capacity8192:
+    jobs: [modules64]
+    force_output: true
+    deadline: 265
+  reasoning8:
+    jobs: [script8]
+    effort: low
+    deadline: 150
+  A-ordinary4:
+    jobs: [script8, inventory32-normal, script8, inventory32-normal]
+    tool_round: true
+    deadline: 385
+  B-ordinary6:
+    jobs: [inventory32-normal, script8, inventory32-normal, script8, inventory32-normal, script8]
+    tool_round: true
+    deadline: 440
+  A-sustained4:
+    jobs: [script8, inventory32-with-audit, script8, inventory32-with-audit]
+    tool_round: true
+    deadline: 385
+  B-sustained6:
+    jobs: [inventory32-with-audit, script8, inventory32-with-audit, script8, inventory32-with-audit, script8]
+    tool_round: true
+    deadline: 440
+  C-extended4:
+    jobs: [inventory32, modules64, inventory32, audit128]
+    tool_round: true
+    deadline: 500
+  D-mixed6:
+    jobs: [audit128, audit128, script8, inventory32-normal, script8, inventory32-normal]
+    tool_round: true
+    arrivals_s: [6, 7, 0, 0.4, 0.8, 1.2]
+    deadline: 530
+  E-agent6:
+    jobs: [script8, inventory32-normal, script8, inventory32-normal]
+    dsh: 2
+    tool_round: true
+    deadline: 570
+  dsh-compaction:
+    dsh: 1
+    compact: true
+    deadline: 445
+  cancellation:
+    jobs: [script8]
+    cancel_after: 7
+    deadline: 35

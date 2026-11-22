@@ -1,0 +1,14 @@
+# dsh_qwen.sh 将模型地址、窗口、路由与限额从 vllm.yaml 填入这份补丁。
+- id: llm-pi-ai
+  config:
+    providers: {}
+- id: agent-default-model
+  config: {}
+- id: dsh-tui
+  config: {}
+- id: dsh-tui-agent-presets
+  config: {}
+- insert:
+    - id: qwen-subagent-guard
+      name: file:///generated-by-dsh-qwen
+      config: {}

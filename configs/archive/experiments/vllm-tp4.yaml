@@ -1,0 +1,5 @@
+# 四卡对照。Graph 或 Eager 由主配置决定。
+service:
+  gpus: [0, 1, 4, 5]
+engine:
+  tensor-parallel-size: 4

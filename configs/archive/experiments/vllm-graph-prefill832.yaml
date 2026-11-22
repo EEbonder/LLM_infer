@@ -1,0 +1,6 @@
+# 调度对照。缩短混跑中的单次预填充分块，可能延长整组耗时。
+engine:
+  enforce-eager: false
+  compilation-config:
+    cudagraph_mode: FULL_DECODE_ONLY
+  long-prefill-token-threshold: 832

@@ -1,0 +1,5 @@
+# TP2 对照。对纯解码捕获完整图，对符合捕获尺寸的其他批次使用分段图。
+engine:
+  enforce-eager: false
+  compilation-config:
+    cudagraph_mode: FULL_AND_PIECEWISE

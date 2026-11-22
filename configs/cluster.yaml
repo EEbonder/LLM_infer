@@ -1,0 +1,36 @@
+# 共享服务入口。后端都绑定 IPv4 回环地址。
+name: qwen38-shared
+state-dir: ~/.local/state/llm-infer
+default-profile: tp2x2
+backend-port-start: 18100
+startup-timeout: 360
+
+gateway:
+  host: 127.0.0.1
+  port: 18050
+  max-inflight: 18
+  default-user-parallel: 3
+  body-timeout: 20
+  queue-timeout: 45
+  request-timeout: 600
+  health-interval: 2
+  affinity-seconds: 900
+  affinity-slack: 1
+  max-body-mib: 12
+  responses: true
+
+# 未来可添加模型配置，并在某个部署方案中给它分配 GPU。
+models:
+  qwen3.8-27b-fp8: configs/vllm.yaml
+
+profiles:
+  tp2x1:
+    qwen3.8-27b-fp8: [[2, 3]]
+  tp2x2:
+    qwen3.8-27b-fp8: [[2, 3], [4, 5]]
+  tp2x3:
+    qwen3.8-27b-fp8: [[2, 3], [4, 5], [6, 7]]
+  tp2x4:
+    qwen3.8-27b-fp8: [[0, 1], [2, 3], [4, 5], [6, 7]]
+  tp4x2:
+    qwen3.8-27b-fp8: [[0, 1, 2, 3], [4, 5, 6, 7]]

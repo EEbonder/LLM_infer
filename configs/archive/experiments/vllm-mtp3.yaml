@@ -1,0 +1,5 @@
+# 开启 3 个草稿 token 的 MTP。Graph 或 Eager 由主配置决定。
+engine:
+  speculative-config:
+    method: mtp
+    num_speculative_tokens: 3

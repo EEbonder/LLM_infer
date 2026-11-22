@@ -1,0 +1,14 @@
+# Local model weights and Python artifacts
+/models/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Local credentials and runtime files
+.env
+.env.*
+*.key
+*.pem
+*.log
+*.sqlite3*
