@@ -9,7 +9,6 @@ const { createUserMessage } = await import(pathToFileURL(require.resolve('@deeps
 export const name = 'qwen-dsh-workload';
 export const inject = ['agents', 'agentPresets', 'subagents', 'llm'];
 
-const route = { provider: 'qwen-remote', model: 'qwen3.8-27b-fp8', reasoningEffort: 'off', maxTokens: 8192 };
 const blocks = text => [{ type: 'text', text }];
 function textOf(content) {
   if (typeof content === 'string') return content;
@@ -50,7 +49,7 @@ function testState(turn) {
   };
 }
 
-async function coding(ctx, parent, sampled) {
+async function coding(ctx, parent, route, sampled) {
   const memo = 'BILLING_' + randomUUID().slice(0, 8);
   const first = await ask(parent,
     `This is an isolated three-file lab project. The previous release memo is ${memo}.
@@ -159,11 +158,12 @@ export function apply(ctx, config) {
     let handle;
     let result;
     try {
+      const route = { ...config.route, reasoningEffort: 'off' };
       handle = await ctx.agents.create({
-        sessionId: randomUUID(), meta: { cwd: process.cwd(), agentPreset: 'qwen-remote-work' },
-        agentOptions: route, setup: async child => { await ctx.agentPresets.mount(child, 'qwen-remote-work'); },
+        sessionId: randomUUID(), meta: { cwd: process.cwd(), agentPreset: config.preset },
+        agentOptions: route, setup: async child => { await ctx.agentPresets.mount(child, config.preset); },
       });
-      result = config.compact ? await compaction(handle.agent) : await coding(ctx, handle.agent, sampled);
+      result = config.compact ? await compaction(handle.agent) : await coding(ctx, handle.agent, route, sampled);
     } catch (error) {
       result = { complete: false, error: error.name, error_code: error.code ?? null };
     } finally {

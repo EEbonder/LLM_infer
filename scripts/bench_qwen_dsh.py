@@ -12,12 +12,8 @@ from time import perf_counter
 
 import yaml
 
-from dsh_qwen_config import render_connection
-from qwen_service import ROOT
-
-
-PRESET = "qwen-remote-work"
-MODEL = "qwen3.8-27b-fp8"
+from dsh_qwen_config import REMOTE_KEY_ENV, REMOTE_PRESET, render_remote_connection
+from qwen_service import ROOT, load_config
 
 
 def fixture(workspace: Path, user: int):
@@ -44,7 +40,7 @@ def fixture(workspace: Path, user: int):
     )
 
 
-def configure_dsh(run: Path, executable: str, url: str, compact: bool):
+def configure_dsh(run: Path, executable: str, url: str, compact: bool, engine):
     # DSH 会更新 profile 的入口文件。只读复用已安装依赖，其他状态放在临时目录。
     source = Path(os.getenv("DSH_HOME") or Path.home() / ".dsh") / "profiles" / "dsh-tui"
     target = run / "home/profiles/dsh-tui"
@@ -55,16 +51,15 @@ def configure_dsh(run: Path, executable: str, url: str, compact: bool):
     if (source.parent / "node_modules").is_dir():
         (target.parent / "node_modules").symlink_to((source.parent / "node_modules").resolve(), target_is_directory=True)
 
-    options = {"executable": executable, "provider": "qwen-remote", "max-active-subagents": 2, "max-depth": 1,
-               "worker-context": 65536, "worker-output": 4096, "compaction": .90, "worker-compaction": .85}
-    patch = yaml.safe_load(render_connection(options, run, MODEL, url, 262144, 8192,
-                                            "QWEN_REMOTE_API_KEY", preset=PRESET))
+    cfg = {"engine": engine, "dsh": load_config()["dsh"]}
+    patch = yaml.safe_load(render_remote_connection(cfg, run, url, executable))
+    route = next(row["config"] for row in patch if row["id"] == "agent-default-model")
     patch.extend([
         {"id": "dsh-tui", "disabled": True},
         {"id": "llm-deepseek", "config": {"apiKeyEnv": "QWEN_BENCH_NO_CLOUD", "baseURL": "http://127.0.0.1:1/v1"}},
         {"insert": [
             {"id": "qwen-dsh-workload", "name": (ROOT / "tests/fixtures/dsh_workload.mjs").as_uri(),
-             "config": {"compact": compact}},
+             "config": {"compact": compact, "route": route, "preset": REMOTE_PRESET}},
         ]},
     ])
     path = run / "patch.yml"
@@ -72,7 +67,7 @@ def configure_dsh(run: Path, executable: str, url: str, compact: bool):
     return path
 
 
-async def dsh_work(url, key, user, spec, rows, workflows):
+async def dsh_work(url, key, user, spec, rows, workflows, *, engine):
     executable = shutil.which("dsh")
     if not executable:
         workflows.append({"user": user, "source": "dsh-sdk", "complete": False, "error": "dsh_not_installed",
@@ -83,12 +78,12 @@ async def dsh_work(url, key, user, spec, rows, workflows):
         workspace = run / "workspace"
         workspace.mkdir()
         fixture(workspace, user)
-        patch = configure_dsh(run, executable, url, spec.get("compact", False))
+        patch = configure_dsh(run, executable, url, spec.get("compact", False), engine)
         result_path = run / "result.jsonl"
         env = os.environ | {
             "DSH_HOME": str(run / "home"), "DSH_TUI_SESSION_ROOT": str(run / "sessions"),
             "DSH_TELEMETRY_DISABLED": "1", "DSH_PERMISSION_MODE": "workspace-write",
-            "QWEN_REMOTE_API_KEY": key, "QWEN_BENCH_NO_CLOUD": "test-fixture",
+            REMOTE_KEY_ENV: key, "QWEN_BENCH_NO_CLOUD": "test-fixture",
             "DEEPSEEK_API_KEY": "test-fixture", "DEEPSEEK_BASE_URL": "http://127.0.0.1:1/v1",
             "QWEN_BENCH_RESULT": str(result_path), "QWEN_BENCH_DSH": str(Path(executable).resolve()),
             "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""),

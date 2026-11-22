@@ -45,10 +45,13 @@ class StreamTests(unittest.TestCase):
 class WorkloadTests(unittest.TestCase):
     def test_full_window_and_separate_worker_cap(self):
         validate_budget(245760, 16384, 262144, 16384)
+        validate_budget(8192, 32768, 262144, 32768)
         with self.assertRaises(ValueError):
             validate_budget(245761, 16384, 262144, 16384)
         with self.assertRaises(ValueError):
             validate_budget(196608, 16384, 262144, 8192)
+        with self.assertRaises(ValueError):
+            validate_budget(8192, 32768, 262144, 16384)
 
     def test_small_samples_have_observed_values_without_p95(self):
         self.assertEqual(samples([13]), {"n": 1, "min": 13, "max": 13})

@@ -1,7 +1,8 @@
 # Qwen3.8-27B-FP8 本地工作后端
 
-两种入口都服务 `qwen3.8-27b-fp8`，模型总窗口为 262144 tokens。服务器启动脚本使用现有
-Conda `infer` 环境。以下地址是各自服务的默认 Base URL。
+两种入口都服务 `qwen3.8-27b-fp8`，模型总窗口为 262144 tokens。DSH 日常主路由用 8K 输出预算，
+长任务可选 16K。服务器启动脚本使用现有 Conda `infer` 环境和本地 FP8 权重。
+共享网关将同一 API 的请求分给两个 vLLM 副本。以下是默认 Base URL。[依赖清单](requirements.txt)
 
 | 使用场景 | 地址 | 默认 GPU | 从哪里开始 |
 | --- | --- | --- | --- |
@@ -102,7 +103,7 @@ ssh.exe -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 127.0.0.1
 
 本机需要 `dsh`、`dsh-tui` profile、Node.js 和 Python 3。服务器验收版本是 DSH `0.1.5-rc.1`
 和 TUI `0.14.0`。可用 `dsh --version` 和 `node --version` 核对，TUI 版本见状态栏。
-一次性复制启动文件并安装 PyYAML。
+复制启动文件与 `vllm.yaml` 并安装 PyYAML。已安装的客户端启用长输出时同样更新这四个文件。
 
 ```powershell
 $SshTarget = '你的A100-SSH别名'
@@ -112,6 +113,7 @@ New-Item -ItemType Directory -Force -Path $QwenTools | Out-Null
 foreach ($File in 'dsh_qwen_remote.py', 'dsh_qwen_config.py', 'dsh_qwen_limits.mjs') {
     scp.exe ('{0}:{1}/scripts/{2}' -f $SshTarget, $ServerProject, $File) $QwenTools
 }
+scp.exe ('{0}:{1}/configs/vllm.yaml' -f $SshTarget, $ServerProject) $QwenTools
 py -3 -m pip install PyYAML
 ```
 
@@ -127,7 +129,7 @@ py -3 "$QwenTools\dsh_qwen_remote.py" --base-url 'http://127.0.0.1:18050/v1'
 运行 `/model`，选「Qwen 远程 256K」。状态栏应显示模型 ID 和「远程 Qwen 工作」。
 远程 provider 为 `qwen-remote`，协议为 `openai-completions`。原有线上 DeepSeek 可通过模型菜单切换，
 切换前按工作区内容决定是否开新会话。直接运行 `dsh-tui` 会读取原启动配置。启动器支持
-`--dump-config` 查看叠加后的配置，也支持用 `--dsh` 指定本机 DSH 入口。
+`--dump-config` 预览配置、`--config` 指定另一个配置文件，并可用 `--dsh` 指定本机 DSH 入口。
 
 ### 检查 API 或流式输出
 
@@ -223,14 +225,14 @@ py -3 "$QwenTools\dsh_qwen_remote.py" --base-url 'http://127.0.0.1:18050/v1'
 
 ## 让 DSH 并行工作
 
-本地与远程工作 preset 沿用 DSH 的文件工具、Shell 和审批。窗口包括系统提示、工具、
-历史与输出。两种主路由和子任务的预算如下。
+本地与远程工作 preset 沿用 DSH 的文件工具、Shell 和审批。主路由和子任务的预算如下。
 
 | 用途 | 本地或远程路由 | DSH 窗口 | 每次输出上限 |
 | --- | --- | ---: | ---: |
-| 主 Agent | `qwen-local` / `qwen-remote` | 262144 | 8192 |
+| 日常主 Agent | `qwen-local` / `qwen-remote` | 262144 | 8192 |
+| 长报告或长代码 | `qwen-local-long` / `qwen-remote-long` | 262144 | 16384 |
 | 普通 Spawn | `subagent` | 65536 | 4096 |
-| 大型独立任务 | `subagent_large` | 262144 | 8192 |
+| 大型独立任务 | `subagent_large` | 262144 | 16384 |
 | 继承已完成的父历史 | `subagent_fork` | 262144 | 8192 |
 
 本地 preset 最多 3 个活动子 Agent，远程最多 2 个，嵌套深度均为 1。达到上限时，等当前子任务结束后再派。
@@ -240,7 +242,25 @@ py -3 "$QwenTools\dsh_qwen_remote.py" --base-url 'http://127.0.0.1:18050/v1'
 主路由与普通子任务在窗口约 90% 与 85% 开始压缩，可用 `/tokens` 查看。
 
 `/effort off` 关闭显式思考，Low、Medium、High 分别映射 `low`、`medium`、`xhigh`。
-上下文大时，同一实例上的冷长预填充会让短任务变慢。高峰时可以把长任务错开发出。
+
+### 按需使用长输出
+
+报告或代码确实需要更长正文时，用 `/model` 切到「Qwen 本地长输出」或「Qwen 远程长输出」。
+大型独立委派可要求 Agent 使用 `subagent_large`。完成后在模型菜单切回日常 256K 路由。
+窗口包括系统提示、历史、工具和输出。思考、工具调用与正文共用本轮输出预算。
+要给 16K 输出留满空间，模板化后的输入最多 245760 tokens。多文件改动可以分步用工具编辑和验收。
+
+服务器下次启动时从 [vllm.yaml](configs/vllm.yaml) 读取 16384-token 上限。
+本地 DSH 使用活动实例的配置，远程 DSH 从共享网关经过鉴权的 `/v1/models` 读取
+`max_output_tokens`。旧网关或仍是 8K 的实例会沿用 8K 路由。部署新配置后重开 DSH 即可看到长输出。
+需要回滚至 8K 时，把 `override-generation-config.max_new_tokens` 改回 8192，
+待在途请求结束后重新启停对应服务。
+
+直接调 API 时，Chat Completions 用 `max_completion_tokens` 或兼容字段 `max_tokens`，
+两者同时提供时取前者。Responses 用 `max_output_tokens`。省略时 vLLM 的默认上界为 16384，
+实际生成可以提前结束。实际可用量还受输入后的剩余窗口限制。共享网关的排队限时 45 秒，
+上游推理限时 600 秒。生成到上限会分别报告 `finish_reason=length` 或不完整的 Responses。
+32K 输出只在隔离实例验收。[输出预算实测](docs/experiments.md#长上下文与输出预算)
 
 ## 可选 Codex CLI 接入
 
@@ -296,5 +316,5 @@ try { codex --profile qwen-remote } finally { Remove-Item Env:QWEN_REMOTE_API_KE
 
 ## 实验与基准
 
-[实验总报告](docs/experiments.md) 汇总 256K 验收、Graph 与 MTP、共享拓扑、长输出、DSH 回归、
-实机验收状态和复现实验的命令。[配置归档](configs/archive/README.md) 提供各实验参数和启动方式。
+[实验总览](docs/experiments.md) 汇总推荐配置、实测结果及待验证事项，并索引详细报告与原始数据。
+[配置归档](configs/archive/README.md) 保存复现实验所需的历史参数。

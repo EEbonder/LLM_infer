@@ -221,7 +221,7 @@ async def measure(cluster, manifest, metrics, action, deadline, check, rows):
     return elapsed, error, observed, engines
 
 
-async def api_work(client, keys, job, salt, expected_decisions, task, spec, tokenizer, window, rows, results):
+async def api_work(client, keys, job, salt, expected_decisions, task, spec, tokenizer, limits, rows, results):
     is_workflow = spec.get("tool_round", False)
     effort = spec.get("effort")
     begin = perf_counter()
@@ -256,6 +256,12 @@ async def api_work(client, keys, job, salt, expected_decisions, task, spec, toke
         validate_delivery, flow.answer, task, delivery["evidence"], expected_decisions,
     )
     deliverable = delivery["quality"]["complete"]
+    if spec.get("force_output"):
+        deliverable = delivery["capacity_ok"] = bool(
+            healthy_request(delivery) and delivery["evidence"]
+            and delivery["input"] == job.target and delivery["output"] == job.tokens
+            and delivery["finish_reason"] == "length"
+        )
     completed_tool = None
     if is_workflow and healthy_request(delivery):
         filename = f"inventory_{job.user}.py"
@@ -267,7 +273,7 @@ async def api_work(client, keys, job, salt, expected_decisions, task, spec, toke
         ]
         tools = [TOOL]
         input_tokens = await asyncio.to_thread(token_length, tokenizer, history, tools, effort)
-        validate_budget(input_tokens, 128, window, 8192)
+        validate_budget(input_tokens, 128, *limits)
         tool, tool_flow = await request(Job(job.user, job.label, None, 0, history, 128, {}),
                                          "tool-call", tools=tools, tool_choice="required")
         calls = list(tool_flow.calls.values())
@@ -290,7 +296,7 @@ async def api_work(client, keys, job, salt, expected_decisions, task, spec, toke
                 template_call = calls[0] | {"function": function | {"arguments": parsed}}
                 template_history = history[:-2] + [history[-2] | {"tool_calls": [template_call]}, history[-1]]
                 input_tokens = await asyncio.to_thread(token_length, tokenizer, template_history, tools, effort)
-                validate_budget(input_tokens, 1024, window, 8192)
+                validate_budget(input_tokens, 1024, *limits)
                 follow, after = await request(Job(job.user, job.label, None, 0, history, 1024, {}),
                                               "tool-result", tools=tools, tool_choice="none")
                 follow["tool_receipt_ok"] = receipt in after.answer
@@ -325,7 +331,7 @@ def report_rows(rows, flows, elapsed):
 async def run_workload(args):
     workload = yaml.safe_load(args.workload.read_text())
     cases, scenarios = workload["tasks"], workload["scenarios"]
-    names = args.scenario or list(scenarios)
+    names = args.scenario or [name for name, scenario in scenarios.items() if not scenario.get("opt_in")]
     if unknown := set(names) - scenarios.keys():
         raise ValueError("未知场景 " + ", ".join(sorted(unknown)))
     accounts = json.loads(args.keys.read_text())
@@ -377,12 +383,12 @@ async def run_workload(args):
                 async with asyncio.TaskGroup() as group:
                     for (job, salt, ledger), key in zip(jobs, normal):
                         group.create_task(api_work(client, keys, job, salt, ledger, cases[key], spec,
-                                                   tokenizer, window, rows, flows))
+                                                   tokenizer, (window, cap), rows, flows))
                     if native:
                         from bench_qwen_dsh import dsh_work
 
                         for user in range(len(jobs), len(jobs) + native):
-                            group.create_task(dsh_work(url, keys[user], user, spec, rows, flows))
+                            group.create_task(dsh_work(url, keys[user], user, spec, rows, flows, engine=engine))
 
             elapsed, error, stats, engine_stats = await measure(
                 cluster, manifest, metrics, action, spec["deadline"], check, rows,
@@ -421,3 +427,6 @@ async def run_workload(args):
             unexpected = [row for row in api_rows if not healthy_request(row) and row.get("error") != "cancelled"]
             if error or unexpected:
                 raise RuntimeError(error or "benchmark_request_failed")
+            if spec.get("force_output") and not all(
+                    row["capacity_ok"] for row in api_rows if row["stage"] == "delivery"):
+                raise RuntimeError("benchmark_capacity_mismatch")

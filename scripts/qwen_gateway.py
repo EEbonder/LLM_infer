@@ -338,6 +338,13 @@ class Gateway:
         self.runtime = Path(manifest["runtime"])
         self.accounts = Accounts(self.runtime / "accounts.sqlite3")
         self.models = manifest["models"]
+        self.output_caps = {}
+        for node in manifest["nodes"]:
+            engine = node["engine"]
+            cap = engine.get("override-generation-config", {}).get("max_new_tokens")
+            if cap is not None:
+                model = engine["served-model-name"][0]
+                self.output_caps[model] = min(cap, self.output_caps.get(model, cap))
         self.admission = Admission(self.settings, [Backend(**row) for row in manifest["backends"]])
         self.status_counts = Counter()
         self.client = httpx.AsyncClient(
@@ -363,7 +370,9 @@ class Gateway:
             return error.response()
         return JSONResponse({"object": "list", "data": [
             {"id": name, "object": "model", "created": 0, "owned_by": "local",
-             "max_model_len": length} for name, length in self.models.items()
+             "max_model_len": length,
+             **({"max_output_tokens": self.output_caps[name]} if name in self.output_caps else {})}
+            for name, length in self.models.items()
         ]}, headers={"Cache-Control": "no-store"})
 
     async def write_stream(self, response, send, show_usage, result):

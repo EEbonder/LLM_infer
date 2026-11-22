@@ -13,13 +13,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
 
-from dsh_qwen_config import publish, render_connection
+import yaml
 
+from dsh_qwen_config import REMOTE_KEY_ENV, REMOTE_PRESET, publish, render_remote_connection
 
-MODEL = "qwen3.8-27b-fp8"
-CONTEXT = 262144
-PRESET = "qwen-remote-work"
-KEY_ENV = "QWEN_REMOTE_API_KEY"
+SCRIPTS = Path(__file__).resolve().parent
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -27,15 +25,21 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def check_gateway(url, key):
+def check_gateway(url, key, model, context):
     request = Request(url + "/models", headers={"Authorization": "Bearer " + key})
     handlers = [NoRedirect()]
     if urlsplit(url).scheme == "http":
         handlers.append(ProxyHandler({}))
     with build_opener(*handlers).open(request, timeout=8) as response:
         models = json.load(response)["data"]
-    if not any(m["id"] == MODEL and m["max_model_len"] == CONTEXT for m in models):
-        raise ValueError("网关未提供指定的 256K Qwen 模型")
+    card = next((entry for entry in models
+                 if entry["id"] == model and entry.get("max_model_len") == context), None)
+    if card is None:
+        raise ValueError(f"网关未提供 {model}（{context} tokens）")
+    output_cap = card.get("max_output_tokens")
+    if output_cap is not None and (type(output_cap) is not int or output_cap < 1):
+        raise ValueError("网关提供的输出上限无效")
+    return output_cap
 
 
 def main():
@@ -45,6 +49,7 @@ def main():
                         help="HTTPS 入口，或 SSH 转发后的回环地址，以 /v1 结尾")
     parser.add_argument("--dsh", default=shutil.which("dsh"), help="本机 dsh 入口")
     parser.add_argument("--profile", default="dsh-tui")
+    parser.add_argument("--config", type=Path, help="vllm.yaml 配置文件")
     parser.add_argument("--patch", type=Path, action="append", default=[], help="追加本机 DSH 补丁")
     parser.add_argument("--dump-config", action="store_true")
     parser.add_argument("tui_args", nargs=argparse.REMAINDER)
@@ -60,20 +65,25 @@ def main():
         parser.error("用 HTTPS 或 SSH 隧道的回环地址，以 /v1 结尾")
 
     executable = shutil.which(args.dsh) or args.dsh
-    options = {"executable": executable, "profile": args.profile, "provider": "qwen-remote",
-               "display-name": "Qwen 远程 256K",
-               "max-active-subagents": 2, "max-depth": 1, "worker-context": 65536,
-               "worker-output": 4096, "compaction": 0.90, "worker-compaction": 0.85}
+    config_path = args.config or SCRIPTS / "vllm.yaml"
+    if args.config is None and not config_path.is_file():
+        config_path = SCRIPTS.parent / "configs/vllm.yaml"
+    cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    engine = cfg["engine"]
     env = os.environ.copy()
+    server_output = None
     if not args.dump_config:
-        key = env.get(KEY_ENV) or getpass("个人 Qwen API Key：").strip()
-        check_gateway(url, key)
-        env[KEY_ENV] = key
+        key = env.get(REMOTE_KEY_ENV) or getpass("个人 Qwen API Key：").strip()
+        server_output = check_gateway(url, key, engine["served-model-name"][0], engine["max-model-len"])
+        if server_output is None:
+            # 旧网关未发布输出上限，维持兼容的日常预算。
+            server_output = cfg["dsh"]["main-output"]
+        env[REMOTE_KEY_ENV] = key
     runtime = Path.home() / ".local/state/llm-infer/dsh-remote"
-    patch = render_connection(options, runtime, MODEL, url, CONTEXT, 8192, KEY_ENV, preset=PRESET)
+    patch = render_remote_connection(cfg, runtime, url, executable, profile=args.profile, server_output=server_output)
     path = runtime / ("remote-" + hashlib.sha256(patch.encode()).hexdigest()[:12] + ".yaml")
     publish(path, patch)
-    env["DSH_TUI_PRESET"] = PRESET
+    env["DSH_TUI_PRESET"] = REMOTE_PRESET
     for name in ("NO_PROXY", "no_proxy"):
         env[name] = ",".join(filter(None, [env.get(name), parsed.hostname]))
     command = [executable, "--profile", args.profile, "--patch", str(path)]

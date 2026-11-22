@@ -57,4 +57,4 @@ python -B scripts/bench_qwen_api.py --group 261888
 
 基准用 `--output` 保存 JSONL，`--warm` 重放同一前缀。`--output-tokens 512 --full-output`
 固定常规输出长度，接近上限的请求按剩余 token 预算生成。
-完整结果与复现步骤见[实验总报告](../../docs/experiments.md#复现与原始数据)。
+完整结果与复现步骤见[单实例性能报告](../../docs/experiments/inference-optimization.md#复现单实例性能)。

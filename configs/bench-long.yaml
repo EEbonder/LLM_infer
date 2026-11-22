@@ -1,6 +1,6 @@
 # K 以 1024 计。target 是任务的实际生成目标，budget 是请求总输出上限。
 tasks:
-  script8:
+  script8: &script8
     input: 8192
     target: 2048
     budget: 4096
@@ -67,7 +67,7 @@ tasks:
       cases spanning negative paths and fixtures. Include each named public function and the
       checklist sections. Give all source directly, without ellipses or delegated files.
       Aim for about 600 substantive lines across the eight files.
-  audit128:
+  audit128: &audit128
     input: 131072
     target: 8192
     budget: 8192
@@ -142,6 +142,18 @@ tasks:
       ticket a concrete operation, confirmation check, safe retry and retained result, and
       retain its cohort and file count. Cover every ticket. Include distinct behavior for
       initially rejected tickets, repeated retries, and partial processing of a cohort.
+  capacity32k-8k:
+    <<: *inventory32
+    target: 8192
+    budget: 8192
+  capacity128k-16k:
+    <<: *audit128
+    target: 16384
+    budget: 16384
+  capacity8k-32k:
+    <<: *script8
+    target: 32768
+    budget: 32768
 
 scenarios:
   script8:
@@ -182,6 +194,26 @@ scenarios:
     jobs: [modules64]
     force_output: true
     deadline: 265
+  capacity32k-8k:
+    jobs: [capacity32k-8k]
+    opt_in: true
+    force_output: true
+    deadline: 265
+  capacity128k-16k:
+    jobs: [capacity128k-16k]
+    opt_in: true
+    force_output: true
+    deadline: 520
+  capacity192k-16k:
+    jobs: [synthesis192]
+    opt_in: true
+    force_output: true
+    deadline: 550
+  capacity8k-32k:
+    jobs: [capacity8k-32k]
+    opt_in: true
+    force_output: true
+    deadline: 620
   reasoning8:
     jobs: [script8]
     effort: low
@@ -216,6 +248,10 @@ scenarios:
     dsh: 2
     tool_round: true
     deadline: 570
+  dsh-workflow:
+    dsh: 1
+    opt_in: true
+    deadline: 240
   dsh-compaction:
     dsh: 1
     compact: true

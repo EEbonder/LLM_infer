@@ -32,7 +32,8 @@ engine:
   tool-call-parser: qwen3_coder
   reasoning-parser: qwen3
   default-chat-template-kwargs: {enable_thinking: false}
-  override-generation-config: {max_new_tokens: 8192}
+  # 服务端输出上限。DSH 的日常请求预算在下方单独配置。
+  override-generation-config: {max_new_tokens: 16384}
   enable-prompt-tokens-details: true
   enable-request-id-headers: true
   disable-uvicorn-access-log: true
@@ -41,8 +42,11 @@ dsh:
   executable: ~/.local/bin/dsh
   profile: dsh-tui
   max-active-subagents: 3
+  remote-max-active-subagents: 2
   max-depth: 1
+  main-output: 8192
   worker-context: 65536
   worker-output: 4096
+  large-output: 16384
   compaction: 0.90
   worker-compaction: 0.85

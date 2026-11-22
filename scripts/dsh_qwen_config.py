@@ -10,6 +10,8 @@ import yaml
 
 
 PRESET = "qwen-work"
+REMOTE_PRESET = "qwen-remote-work"
+REMOTE_KEY_ENV = "QWEN_REMOTE_API_KEY"
 EFFORTS = {"off": None, "low": "low", "medium": "medium", "high": "xhigh"}
 
 
@@ -72,7 +74,7 @@ process.exit(1);
     return Path(manifest).parent / "presets/standard/agent.cordis.yml"
 
 
-def make_work_preset(options, runtime, model, main, worker, limits, preset):
+def make_work_preset(options, runtime, model, main, worker, large_route, limits, preset):
     source = standard_preset(options["executable"], options.get("profile", "dsh-tui"))
     rows = yaml.load(source.read_text(encoding="utf-8"), Loader=PresetLoader)
     entries = {row["id"]: row for row in rows_at_all_levels(rows) if "id" in row}
@@ -82,7 +84,7 @@ def make_work_preset(options, runtime, model, main, worker, limits, preset):
         "config": {"provider": "spawn", "toolName": "subagent_large", "backgroundMode": "continuable"},
     }
     entries["delegation"]["config"].append(large)
-    for row, route in ((entries["tool-subagent"], worker), (large, main),
+    for row, route in ((entries["tool-subagent"], worker), (large, large_route),
                        (entries["tool-subagent-fork"], main)):
         row["config"].update({
             "maxDepth": options["max-depth"],
@@ -108,7 +110,7 @@ def make_work_preset(options, runtime, model, main, worker, limits, preset):
     return root
 
 
-def render_connection(options, runtime, model, url, context, tokens, key_env, patch=None, preset=PRESET):
+def render_connection(options, runtime, model, url, context, server_output, key_env, patch=None, preset=PRESET):
     if patch is None:
         patch = [{"id": id, "config": {}} for id in
                  ("llm-pi-ai", "agent-default-model", "dsh-tui", "dsh-tui-agent-presets")]
@@ -116,14 +118,24 @@ def render_connection(options, runtime, model, url, context, tokens, key_env, pa
     entries = {item["id"]: item for row in patch for item in row.get("insert", [row])}
     main = options.get("provider", "qwen-local")
     worker = main + "-worker"
+    # 完整的旧基线配置只通过引擎声明主路由预算。
+    daily = min(options.get("main-output", server_output), server_output)
+    large = min(options.get("large-output", daily), server_output)
     limits = {
-        main: (context, tokens, options["compaction"]),
-        worker: (options["worker-context"], options["worker-output"], options["worker-compaction"]),
+        main: (context, daily, options["compaction"]),
+        worker: (options["worker-context"], min(options["worker-output"], server_output),
+                 options["worker-compaction"]),
     }
+    display = {main: options.get("display-name", "Qwen 本地 256K"), worker: "Qwen 子任务"}
+    large_route = main
+    if large > daily:
+        large_route = main + "-long"
+        limits[large_route] = (context, large, options["compaction"])
+        display[large_route] = options.get("long-display-name", "Qwen 本地长输出")
     providers = entries["llm-pi-ai"]["config"].setdefault("providers", {})
     for route, (window, output, _) in limits.items():
         providers[route] = {
-            "displayName": options.get("display-name", "Qwen 本地 256K") if route == main else "Qwen 子任务",
+            "displayName": display[route],
             "api": "openai-completions", "baseURL": url, "apiKeyEnv": key_env,
             "streamIdleTimeoutMs": 300_000, "timeoutMs": 900_000, "reasoning": "off",
             "retryPolicy": {"mode": "normal", "maxRetries": 1},
@@ -139,7 +151,7 @@ def render_connection(options, runtime, model, url, context, tokens, key_env, pa
         }
     entries["agent-default-model"]["config"] = {"provider": main, "model": model}
     entries["dsh-tui"]["config"] = {"provider": main, "model": model, "effort": "off", "preset": preset}
-    preset_root = make_work_preset(options, runtime, model, main, worker, limits, preset)
+    preset_root = make_work_preset(options, runtime, model, main, worker, large_route, limits, preset)
     entries["dsh-tui-agent-presets"]["config"] = {
         "default": preset, "roots": [{"path": str(preset_root), "trust": "system"}],
     }
@@ -148,6 +160,22 @@ def render_connection(options, runtime, model, url, context, tokens, key_env, pa
     guard["config"] = {
         "maxActiveSubagents": options["max-active-subagents"], "maxDepth": options["max-depth"],
         "routes": [{"provider": route, "model": model} for route in limits],
-        "label": options.get("display-name", "Qwen 本地 256K"),
+        "label": display[main],
     }
     return yaml.safe_dump(patch, sort_keys=False, allow_unicode=True)
+
+
+def render_remote_connection(cfg, runtime, url, executable, *, profile="dsh-tui", server_output=None):
+    dsh, engine = cfg["dsh"], cfg["engine"]
+    options = dsh | {
+        "executable": executable, "profile": profile, "provider": "qwen-remote",
+        "display-name": "Qwen 远程 256K", "long-display-name": "Qwen 远程长输出",
+        "max-active-subagents": dsh["remote-max-active-subagents"],
+    }
+    cap = engine["override-generation-config"]["max_new_tokens"]
+    if server_output is not None:
+        cap = min(cap, server_output)
+    return render_connection(
+        options, runtime, engine["served-model-name"][0], url, engine["max-model-len"], cap,
+        REMOTE_KEY_ENV, preset=REMOTE_PRESET,
+    )
