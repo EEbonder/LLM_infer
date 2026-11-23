@@ -37,7 +37,7 @@ tasks:
       checklist sections. For each, provide a concise decision, concrete example from the archive,
       and validation steps. Include one directory layout, a collision decision table and a rollback
       sequence. Allocate roughly 150–200 words to each section so all sections fit in one delivery.
-  inventory32-with-audit:
+  inventory32-with-audit: &inventory32_audit
     input: 32768
     target: 3072
     budget: 4096
@@ -154,6 +154,23 @@ tasks:
     <<: *script8
     target: 32768
     budget: 32768
+  topology-script4:
+    <<: *script8
+    input: 4096
+  topology-script8:
+    <<: *script8
+    budget: 8192
+  topology-inventory-audit:
+    <<: *inventory32_audit
+    budget: 8192
+  topology-inventory-long:
+    <<: *inventory32
+    budget: 8192
+  topology-window-check:
+    <<: *handover240
+    input: 261888
+    target: 256
+    budget: 256
 
 scenarios:
   script8:
@@ -230,7 +247,7 @@ scenarios:
     jobs: [script8, inventory32-with-audit, script8, inventory32-with-audit]
     tool_round: true
     deadline: 385
-  B-sustained6:
+  B-sustained6: &sustained6
     jobs: [inventory32-with-audit, script8, inventory32-with-audit, script8, inventory32-with-audit, script8]
     tool_round: true
     deadline: 440
@@ -248,6 +265,25 @@ scenarios:
     dsh: 2
     tool_round: true
     deadline: 570
+  topology-A-ordinary6:
+    jobs: [inventory32-normal, topology-script4, inventory32-normal, script8, inventory32-normal, topology-script4]
+    opt_in: true
+    tool_round: true
+    deadline: 300
+  topology-B-sustained6:
+    <<: *sustained6
+    jobs: [topology-inventory-audit, topology-script8, topology-inventory-audit, topology-script8, topology-inventory-audit, topology-script8]
+    opt_in: true
+  topology-C-extended4:
+    jobs: [topology-inventory-long, modules64, audit128, synthesis192-extended]
+    opt_in: true
+    tool_round: true
+    deadline: 690
+  topology-256k-check:
+    jobs: [topology-window-check]
+    opt_in: true
+    force_output: true
+    deadline: 220
   dsh-workflow:
     dsh: 1
     opt_in: true

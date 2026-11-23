@@ -48,7 +48,8 @@ cd /path/to/your/project
 
 ## 课题组共享服务
 
-管理员在服务器上启动两副本网关。`start` 等实例就绪。为每个用户单独签发密钥，
+日常 4～6 位活跃用户采用 `tp2x2`，GPU 2、3 和 4、5 各运行一个副本。
+`start` 使用这一默认拓扑并等实例就绪。为每个用户单独签发密钥，
 `keys add` 只在签发时显示密钥。使用课题组认可的私密渠道转交。
 
 ```bash
@@ -76,10 +77,21 @@ cd /mnt/data2/yxj/LLM_infer
 SQLite 保存密钥散列与发放账号的汇总计数。常规日志仅用来观察运行状态，流式取消的用量按已收到的
 usage 统计。会话优先复用原实例，拥堵时允许回退，前缀缓存按用户隔离。
 
-更换拓扑前用 `status` 确认执行与排队均为 0，再执行 `stop`，例如改用 `start tp2x3`。
-可选 `tp2x1`、`tp2x2`、`tp2x3`、`tp2x4` 和 `tp4x2`。两个八卡拓扑需要 GPU 0、1，
-它们也是单用户服务的默认卡。直接执行 `start` 使用默认两副本。共享服务由 tmux 托管。
-[cluster.yaml](configs/cluster.yaml) · [共享拓扑实测](docs/experiments.md#共享拓扑与短输出)
+两位用户经常同时跑多 Agent，或八条执行席位反复占满且出现等待时，可切到 `tp2x3`。
+它在 GPU 6、7 加一个副本。确认这两张卡空闲，且 `status` 显示执行与排队均为 0，再切换。
+
+```bash
+./scripts/serve_cluster.sh stop
+./scripts/serve_cluster.sh start tp2x3
+./scripts/serve_cluster.sh status
+```
+
+高峰结束后，按相同步骤停服并用 `start tp2x2` 切回日常。
+集中处理 192K 台账一类长作业时，八卡都空闲可用 `start tp4x2` 开专场。
+这个拓扑占用单用户服务默认的 GPU 0、1。各拓扑共用地址和个人密钥。
+主 Agent 与两个普通子 Agent 同时推理时占用个人的三条在途额度。高峰时按需选 16K 路由，
+并错开超长冷输入和大篇幅生成。共享服务由 tmux 托管。
+[cluster.yaml](configs/cluster.yaml) · [长输出与真实 Agent 实测](docs/experiments/gpu-topology.md#16k-预算下的正式拓扑选型)
 
 ## Windows 接入
 

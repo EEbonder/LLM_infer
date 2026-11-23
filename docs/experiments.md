@@ -27,6 +27,16 @@ TP2×3 为 11.6 秒。15 人突发受 18 条在途上限约束，额外请求返
 近 256K 混跑，TP2×2 的冷 TTFT 为 95.6 秒，TP4×2 为 58.9 秒。
 各拓扑的队列、KV、分流、失败恢复和复测命令见[共享拓扑报告](experiments/gpu-topology.md)。
 
+## 16K 预算下的正式拓扑
+
+日常选 TP2×2，六卡 TP2×3 用于频繁排队、双多 Agent 或长短混跑的高峰。
+两轮六人持续任务的批次中位数为四卡 92.40 秒、六卡 82.87 秒，四卡的每 GPU 输出速率更高。
+双 DSH 混合批次从 157.39 缩到 144.60 秒，等待峰值从 2 降到 0，DSH 完整交付为 3/4 和 4/4。
+长短混跑的短请求中位 TPOT 从 38.51 降到 25.33 ms/token，单批样本仍有较慢的短请求。
+TP4×2 将带 192K 台账的四人长任务从 429.75 缩到 287.25 秒，适合八卡空闲时的重型任务。
+四到六人同时生成满 16K 的尾延迟待验。
+[完整对照、复现和原始数据](experiments/gpu-topology.md#16k-预算下的正式拓扑选型)
+
 ## 长上下文与输出预算
 
 历史 64K 输入 + 8K 输出在 TP2×2 验收。独立 TP2 实测 245760 输入 + 16384 输出的满窗口。
@@ -68,3 +78,4 @@ Windows 上跨机器调用仍需用实际 iNode VPN 和 SSH 隧道验收，校�
 - [短请求拓扑复现](experiments/gpu-topology.md#复现共享短负载) · [共享原始数据](shared-api-validation-20261122.jsonl)
 - [长输出与 DSH 复现](experiments/long-context-output.md#复现) · [历史长输出原始数据](long-output-validation-20261122.jsonl)
 - [本轮预算与协议原始数据](experiments/output-budget-20261122.jsonl)
+- [本轮拓扑实测与回归 JSONL](experiments/gpu-topology-sustained-20261123.jsonl)
