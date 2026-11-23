@@ -349,8 +349,10 @@ async def run_workload(args):
     cap = engine["override-generation-config"]["max_new_tokens"]
     for name in names:
         scenario = scenarios[name]
-        if len(scenario.get("jobs", [])) + scenario.get("dsh", 0) > min(len(keys), 6):
-            raise ValueError("场景最多六个独立用户，须准备对应密钥")
+        jobs = len(scenario.get("jobs", [])) + scenario.get("dsh", 0)
+        accounts_needed = min(jobs, 1) if scenario.get("single_account") else jobs
+        if jobs > 6 or accounts_needed > len(keys):
+            raise ValueError("场景最多六条任务，须准备对应的独立账号密钥")
         if "arrivals_s" in scenario:
             arrivals = scenario["arrivals_s"]
             if len(arrivals) != len(scenario["jobs"]) or any(delay < 0 for delay in arrivals):
@@ -372,23 +374,25 @@ async def run_workload(args):
             spec = scenarios[name]
             normal = spec.get("jobs", [])
             native = spec.get("dsh", 0)
+            scenario_keys = keys[:1] * (len(normal) + native) if spec.get("single_account") else keys
+            account_count = len(set(scenario_keys[:len(normal) + native]))
             offsets = spec.get("arrivals_s", [index * .65 for index in range(len(normal))])
             jobs = [prepare_job(tokenizer, corpus, name, cases[key], index, offsets[index], spec.get("effort"))
                     for index, key in enumerate(normal)]
             rows, flows = [], []
             started_at = datetime.now().astimezone().isoformat(timespec="seconds")
-            print(f"{name} 已开始（{len(normal) + native} 用户）", flush=True)
+            print(f"{name} 已开始（{account_count} 个账号，{len(normal) + native} 条任务）", flush=True)
 
             async def action():
                 async with asyncio.TaskGroup() as group:
                     for (job, salt, ledger), key in zip(jobs, normal):
-                        group.create_task(api_work(client, keys, job, salt, ledger, cases[key], spec,
+                        group.create_task(api_work(client, scenario_keys, job, salt, ledger, cases[key], spec,
                                                    tokenizer, (window, cap), rows, flows))
                     if native:
                         from bench_qwen_dsh import dsh_work
 
                         for user in range(len(jobs), len(jobs) + native):
-                            group.create_task(dsh_work(url, keys[user], user, spec, rows, flows, engine=engine))
+                            group.create_task(dsh_work(url, scenario_keys[user], user, spec, rows, flows, engine=engine))
 
             elapsed, error, stats, engine_stats = await measure(
                 cluster, manifest, metrics, action, spec["deadline"], check, rows,
@@ -404,6 +408,7 @@ async def run_workload(args):
             data = {
                 "scenario": name, "kind": "capacity" if spec.get("force_output") else "workload",
                 "profile": manifest["profile"], "started_on": started_at,
+                "accounts": account_count,
                 "worker_output_cap": cap, "gpus": [n["service"]["gpus"] for n in manifest["nodes"]],
                 "summary": summary, "engine": engine_stats, "stats": stats,
                 "requests": rows, "workflows": flows,

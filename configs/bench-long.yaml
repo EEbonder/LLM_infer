@@ -171,6 +171,14 @@ tasks:
     input: 261888
     target: 256
     budget: 256
+  turbo-mix-main:
+    <<: *audit128
+    target: 2048
+    budget: 2048
+  turbo-mix-worker:
+    <<: *inventory32
+    target: 2048
+    budget: 2048
 
 scenarios:
   script8:
@@ -288,6 +296,29 @@ scenarios:
     dsh: 1
     opt_in: true
     deadline: 240
+  turbo-agent1:
+    dsh: 1
+    children: 1
+    opt_in: true
+    deadline: 360
+  turbo-agent3:
+    dsh: 1
+    children: 3
+    opt_in: true
+    deadline: 360
+  turbo-fork32:
+    dsh: 1
+    children: 3
+    fork_history: 32768
+    opt_in: true
+    deadline: 480
+  turbo-mix:
+    jobs: [turbo-mix-main, turbo-mix-worker, turbo-mix-worker, turbo-mix-worker]
+    arrivals_s: [7, 0, 0, 0]
+    force_output: true
+    single_account: true
+    opt_in: true
+    deadline: 260
   dsh-compaction:
     dsh: 1
     compact: true

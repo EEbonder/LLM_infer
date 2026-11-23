@@ -20,6 +20,7 @@ FP8 KV 的后端、缩放与长距离准确性留待单独验证。
 | 2026-11-21 优化 | Graph、MTP、TP4、调度，通常 512 输出 | [性能 JSONL](../performance-20261121.jsonl) |
 | 2026-11-22 共享拓扑 | 单至四个 TP2 实例、两个 TP4 实例，通常 96～256 输出 | [共享 JSONL](../shared-api-validation-20261122.jsonl) |
 | 2026-11-22 长输出 | TP2×2 真实任务与多轮工具，独立 TP2 满窗口容量 | [长输出 JSONL](../long-output-validation-20261122.jsonl) |
+| 2026-11-23 单用户 Turbo | TP1/2/4/8、MTP、相同四卡的副本与 DSH 对照 | [Turbo JSONL](single-user-turbo-20261123.jsonl) |
 
 - K 按 1024 计。输入以服务端 `usage.prompt_tokens` 为准，包含聊天模板。当请求达到容量边界，
   以实际输入和实际输出来核对 262144 总窗口。`finish_reason=stop` 表示自然结束，`length` 表示
@@ -84,7 +85,8 @@ FP8 KV 的后端、缩放与长距离准确性留待单独验证。
 | TP8 | 已记录缓存理论用量。TP2 已满足日常配置目标。 |
 
 初次 Eager 启动约 145 秒，重启约 55 秒。上表中的早期 Graph 对照与后续重复试验使用不同批次。
-TP1 的满窗容量通过，冷 TTFT 171.78 秒超过 120 秒目标。TP8 只估算缓存。
+TP1 的满窗容量通过，冷 TTFT 171.78 秒超过 120 秒目标。初次验收只估算了 TP8 缓存，实测见
+[单用户 Turbo 性能上限](#单用户-turbo-性能上限)。
 [1M 归档配置](../../configs/archive/experiments/vllm-1m.experimental.yaml) 已检查 TP4 + YaRN、
 独立端口 18039、模型名和 DSH 路由；百万上下文容量、取证和速度待实测。
 
@@ -214,6 +216,314 @@ DSH 验收使用 0.1.5-rc.1 与 TUI 0.14.0，工具测试在临时项目和其�
 其他请求继续。初次验收的重复启动和抢同卡均被拒绝。Graph 在日常端口 18038 烟测后
 回滚到相同模型 ID 和原生窗口的 Eager，原配置校验值一致。性能实测结束后相关卡回到约
 23 MiB；长输出批则保留正在使用的服务。
+
+## 单用户 Turbo 性能上限
+
+### 环境与对照方法
+
+2026-11-23 在现有 8 张 A100-SXM4 80 GB 上复测。GPU 对均为 NV12，GPU 0–3 和 4–7
+分别对应两路 AMD EPYC 7642 的 NUMA 节点，合计 96 个 CPU 核和约 1 TiB 主机内存。
+驱动 580.82.07，单卡功率限制 400 W，最高 SM 时钟 1410 MHz，显存时钟 1593 MHz。
+复用 `infer` 内的 vLLM 0.34.0、PyTorch 2.14.0、CUDA 13.0、NCCL 2.30.7
+和 Transformers 5.22.2。空闲卡启动前约占 23 MiB。原单用户测试实例经用户确认空闲后停服。
+3 秒采样中，显存占用超过 60000 MiB 且 GPU 利用率至少 80% 时，各卡 SM 时钟中位数为
+1410 MHz，温度样本范围 27–68 ℃。实验结束时八张卡均回到 23 MiB。
+
+各纯 Graph 实例保持 FP8 Marlin、BF16 KV、FP32 DeltaNet 状态、`FLASH_ATTN`（FA2）、
+262144 总窗口、16384 输出上限、8192 批 token 预算、1664 长预填充分块和 4 个运行席位。
+API 起步使用同一组合成代码及前中尾证据，`temperature=0`，关闭思考。等长解码和容量组
+用 `--full-output` 固定生成量，检查服务端实际 `usage`、结束原因和三处证据。
+冷测的 `cache_salt` 唯一，热测紧接着复用相同请求，记录实际命中 token 数。
+服务先经就绪检查和短请求预热。前缀冷测与磁盘编译缓存分别记录。
+
+- 单请求 TPS 使用 SSE 的 `(实际输出 − 1) / (末块时间 − 首块时间)`，TPOT 取倒数。
+  TTFT 从客户端发起请求到收到首个生成块。MTP 可把多个 token 装进一个 SSE 块。
+  块间 P95 针对 SSE 间隔样本，引擎直方图、每请求 E2E 和整组 TPS 独立列出。
+- DSH 使用本机 dsh-core 0.1.5-rc.1 和 TUI profile 0.14.0 的 SDK，在临时 Python 项目中
+  实际读文件、派发子 Agent、运行测试、分两轮改代码、Fork 继承上文并生成交接报告。
+  记录任务完成时间、自然生成长度和实测流重叠数。隔离网关对照使用同一账号和同四张 GPU。
+- 单卡在 GPU 6，两卡在 2、3，首轮四卡在 0、1、4、5。独立实例可在互不重叠的 GPU 上并行采集，
+  共用主机。八卡阶段独占 GPU。复本对照将两种拓扑固定在 GPU 2、3、4、5。
+
+### 等长输出与缓存
+
+8K 输入、实际生成 2048 tokens，每档各三次冷测与三次热测。区间为三次实测最小值到最大值。
+
+| Graph | 冷 TTFT 中位数（s） | 冷 TPOT 中位数（ms） | 冷 Decode TPS 中位数及区间 | 热 TTFT 中位数（s） | 热命中 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TP1 | 2.700 | 20.652 | 48.422（48.415–48.426） | 0.301 | 7488 |
+| TP2 | 1.456 | 13.152 | 76.035（76.010–76.036） | 0.191 | 7488 |
+| TP4 | 0.840 | 8.841 | 113.103（113.077–113.105） | 0.162 | 7488 |
+| TP8 | 0.571 | 7.389 | 135.336（135.330–135.352） | 0.175 | 8064 |
+
+TP4 比 TP2 提高约 49% 的单请求解码速率。TP8 再提高约 20%，热 8K 的 TTFT
+已接近固定请求开销。TP1 省去跨卡规约，仍需单张卡读取全部模型权重，实测是四档中最慢。
+
+首轮长请求实际生成 4096 tokens。末列的窗口请求使用 261888 输入加 256 输出，
+各档都取回三处证据，且实际结束原因为 `length`。
+
+| Graph | 32K 冷 TTFT / TPS | 128K 冷 TTFT / TPS | 近 256K 冷 TTFT / 热 TTFT |
+| --- | ---: | ---: | ---: |
+| TP1 | 11.790 s / 45.978 | 63.626 s / 39.330 | 171.596 s / 未测 |
+| TP2 | 6.323 s / 72.351 | 33.123 s / 63.244 | 88.237 s / 1.085 s |
+| TP4 | 3.616 s / 108.941 | 18.276 s / 94.706 | 48.102 s / 0.865 s |
+| TP8 | 2.361 s / 129.494 | 11.005 s / 110.379 | **28.136 s** / 0.802 s |
+
+TP8 满窗数值为三次冷、热重放的中位数。冷测范围 28.118–28.188 秒，热命中
+261632 tokens，TP2、TP4 为 261248。TP1 的窗口容量通过，冷首响超过 120 秒验收目标。
+缓存命中大幅减少预填充，长历史的 Decode 仍需读取已有 KV。
+
+四卡补测使用 GPU 0、1、6、7。合并首轮与补测，128K 三次冷 TTFT 的中位数为
+18.276 秒（18.256–18.295），解码中位数为 94.68 tokens/s。近满窗三次冷 TTFT 中位数
+48.000 秒（47.844–48.102），TP2 的三次中位数为 88.191 秒（88.038–88.237）。
+近满窗冷测的引擎内部 Prefill 时间，TP1 单次为 171.00 秒，TP2、TP4、TP8 的三次
+中位数分别为 87.61、47.40、27.58 秒。客户端 TTFT 还包含请求处理和首块传输。
+
+### 显存、计算与通信
+
+| Graph | 每卡加载权重 | 引擎报告的 KV 容量 | 从提交启动到监听 | Graph 捕获每卡 |
+| --- | ---: | ---: | ---: | ---: |
+| TP1 | 27.90 GiB | 529986 | 48 s | 约 1 s / 0.10 GiB |
+| TP2 | 14.17 GiB | 1504478 | 54 s | 约 1 s / 0.10 GiB |
+| TP4 | 7.15 GiB | 3472186 | 54 s | 约 1 s / 0.10 GiB |
+| TP8 | 3.59 GiB | 3617321 | 146 s | 约 1 s / 0.10 GiB |
+
+采用现有编译缓存。TP8 首轮 `init engine` 包括缓存建模和预热，共 96.05 秒，
+启动后的首个请求仍记录到 Triton JIT。TP8 诊断首试的 `--observability-config` 由 CLI 拒绝，
+用本版支持的 `--cudagraph-metrics` 重跑。运行期统计观察到 Decode 使用 `FULL`，
+Prefill 使用 `NONE`。保留 `FULL_DECODE_ONLY`，TP2 的 `FULL_AND_PIECEWISE`
+对照见前文。 [vLLM CUDA Graph 模式](https://docs.vllm.ai/en/latest/design/cuda_graphs/)
+
+模型有 24 个 Q 头和 4 个 KV 头，头维度为 256。TP4 和 TP8 都保留每卡一个完整 BF16 KV 头，
+TP8 每个全注意力 KV 头被复制两次。16 个层合计每 token 每卡 16 KiB，满窗约 4 GiB/卡，
+另有分页与 Gated DeltaNet 状态。继续增加 TP 可分摊权重读取和预填充计算，
+每卡的长历史 KV 读取不会按 4→8 的比例下降。A100 SXM4 80 GB 的规格带宽为 2039 GB/s，
+FP8 权重走 Marlin 解量化的 BF16 路径。 [NVIDIA A100 规格](https://www.nvidia.com/en-us/data-center/a100/)
+
+短时 CUDA trace 在热 8K Decode 中采集 20 个迭代。TP1、TP2、TP4 和 TP8 的每个 rank 都记录到
+20 次 `cudaGraphLaunch`。下表先按 rank 计算各类命名内核占 GPU 内核时长总和的比例，
+再取中位数。NVLink 来自另一次热 8K / 512 输出测试的每卡发送计数差，包含剩余预填充。
+
+| Graph | Marlin | 全注意力 | 自定义跨卡规约 | NCCL 内核 | NVLink 发出 / 卡 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TP1 | 77.63% | 3.79% | 0% | 0% | 0 |
+| TP2 | 65.79% | 5.75% | 6.74% | 0.15% | 约 1.74 GiB |
+| TP4 | 56.79% | 7.58% | 10.43% | 0.28% | 约 3.55 GiB |
+| TP8 | 45.25% | 7.75% | 24.35% | 0.34% | 约 5.12 GiB |
+
+TP8 的 NVLink 采样请求用时 3.94 秒。高频小规约的同步时间已占可观比例，
+链路平均字节速率仍远低于硬件峰值。CPU 系统性能计数器受本机权限限制，
+本轮用 CUDA API 事件识别 Graph 重放。
+TP2 热短 Decode 的 Marlin 占用最高，权重读取、解量化与矩阵乘法是主要 GPU 内核开销。
+输入变长后，注意力读取历史 KV 的开销上升。
+
+### MTP 的速度与停顿
+
+本地权重索引含 22 个 `mtp.*` 张量。启用三个草稿 token 后，引擎日志确认加载 MTP，
+运行期以四个 query token 进行一次 `FULL` Graph 验证。TP4 的三次 8K 冷测，
+实际生成各 2048 tokens，解码中位数为 194.63 tokens/s，TPOT 为 5.138 ms。
+接受率 85.13%–85.81%，平均接受长度含主模型 token 约 3.56。
+客户端 SSE 块间 P95 从纯 Graph 的约 9 ms 增至约 19 ms。生成速率和流式停顿需要分别评估。
+
+同一 TP4 上，32K 冷输入和 4096 实际输出时，MTP3 减至 92.89 tokens/s，
+低于纯 Graph 的 108.94，草稿接受率仍为 84.64%。多 query 验证和草稿层都会访问历史，
+上下文增长后，每轮处理成本可能超过多接受几个 token 的收益。接受率衡量草稿命中，
+整体速度还取决于这些读写和计算开销。128K / 4096 的接受率为 85.35%，实测速率进一步降至
+31.06 tokens/s，纯 Graph 为 94.71 tokens/s。四个并行 8K 请求各输出 1024 时，
+MTP3 的整组 TPS 为 435.50，纯 Graph 为 318.59，冷组耗时 9.41 秒和 12.86 秒。
+[vLLM 0.34.0 推测解码参数](https://docs.vllm.ai/en/v0.34.0/features/speculative_decoding/)
+
+TP2 + MTP3 用相同输出量，8K 冷三次中位数为 147.50 tokens/s。32K 单次为 77.10，
+纯 Graph 为 72.35。这点速度收益伴随 SSE 块间 P95 增至约 44.8 ms。
+到 128K，MTP3 降至 27.65，纯 Graph 为 63.24。当前在确认为短上下文的任务上才有明确收益，
+收益随 TP 和历史长度变化。
+
+TP8 + MTP3 是本轮 8K / 2048 的单请求最快档。三次冷测中位数 218.82 tokens/s，
+范围 213.39–226.69。草稿接受率 82.57%–89.61%，中位 85.33%，实际 TPOT 中位数 4.57 ms。
+相较 TP4 + MTP3 再增加四卡，速率提高约 12%。
+在 128K / 4096 对照中，TP8 + MTP3 为 29.14 tokens/s、34.32 ms/token，接受率为 76.47%，
+纯 Graph 为 110.38 tokens/s。三个 TP 档的 MTP3 长窗结果都低于对应的纯 Graph。
+本轮 MTP 深度固定为 3，MTP1、MTP5 保留前文的历史结果。
+
+本机安装版已有 N-gram 与 GPU Suffix 实现。它们通过匹配既有 token 片段提议草稿，
+更适合查找复制和重复编辑场景。默认 Suffix 还使用已完成请求的语料，影响复现条件。
+本轮只读检查这两条路径。 [vLLM Suffix Decoding](https://docs.vllm.ai/en/latest/features/speculative_decoding/suffix/)
+
+### 连续批处理和长短混跑
+
+每条输入 8192、实际输出 1024，冷前缀同时提交。每个档位一组。TPS 列是整组产出，
+单条列取四并发时四条请求各自 Decode TPS 的中位数。
+
+| Graph | 1 / 2 / 4 请求的整组 TPS | 四并发单条 Decode TPS | 四并发整组耗时 |
+| --- | ---: | ---: | ---: |
+| TP2 | 68.46 / 122.01 / 202.22 | 70.44 | 20.26 s |
+| TP4 | 102.88 / 185.92 / 318.59 | 106.47 | 12.86 s |
+| TP8 | 125.06 / 216.66 / 394.38 | 124.12 | 10.39 s |
+
+TP2 对照 `max-num-seqs=1/2/4`，单请求 TPOT 都约 13.2 ms，四并发整组分别用
+59.73、33.54、20.26 秒。保持四个运行席位覆盖主 Agent 加三个子 Agent。
+保留 8192 批预算和 1664 长预填充分块，先前 832 分块的尾延迟和整组耗时对照见上文。
+
+混跑为 128K 主请求加三个 32K 短请求，先等三个短请求各自出首块，再发送主请求。
+每条都实际输出 2048。短请求指标汇总三条请求，停顿为三个流中最长的一次。
+每档一组冷测和相同内容的一组热测。
+
+| Graph | 冷短请求 TPOT 中位数 | 冷最长 SSE 停顿 | 冷整组 | 热整组 | 冷 KV 峰值 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TP2 | 35.93 ms | 697.73 ms | 93.79 s | 39.84 s | 16.13% |
+| TP4 | 21.86 ms | 383.71 ms | 56.43 s | 25.29 s | 7.01% |
+| TP8 | 17.60 ms | 218.56 ms | 44.20 s | 22.67 s | 6.65% |
+
+三组皆无抢占。长预填充与短解码共享计算轮次，冷长请求使短请求 TPOT 明显上升。
+四卡降低这类干扰的幅度最大，八卡相对四卡把冷批次缩短约 22%，热批次缩短约 10%。
+
+### 真实 DSH 工作流
+
+| 直连 Graph | 主 Agent + 一个子 Agent | 主 Agent + 三个子 Agent | 三子轮总输出 |
+| --- | ---: | ---: | ---: |
+| TP2 | 161.47 s，阶段一提前修完两处，流程未通过 | 142.93 s，通过 | 11473 |
+| TP4 | 96.76 s，观察到两个子流，归为筛选样本 | 88.23 s，通过 | 11487 |
+| TP8 | 61.21 s，通过 | 69.16 s，通过 | 11853 |
+
+每列为首轮筛选的单次记录，包含读取文件、委派、等工具结果、两轮修复与测试、Fork 以及
+交接报告。三子轮都观察到最多三个子流，四卡和八卡观察到父子共四条模型流。
+输出长度由模型自然决定。TP2 一子按同样上限复测成功，耗时 106.84 秒。
+后续同卡数比较固定测试账号和子 Agent 上限。
+
+同四张 GPU 的对照使用一个测试账号和四条网关在途席位。两种拓扑走同一 Gateway。
+配对的 DSH 测试使用相同预设和工作流，允许自然生成。下表仅用完成操作和检查的样本计算时间。
+
+| GPU 2、3、4、5 | 一子任务 | 三子任务成功数 | 三子任务成功耗时 |
+| --- | ---: | ---: | ---: |
+| TP4×1 | 94.58 s | 3/3 | 中位数 89.86 s，87.16–99.86 s |
+| TP2×2 | 139.86 s | 2/3 | 117.72 s、150.44 s |
+
+TP2×2 的另一轮在 116.51 秒结束，折扣金额测试仍失败。两种拓扑都有实际并行子流。
+三子样本的报告长度和工具调用次数各有差异，失败样本和各轮 token 数保存在 JSONL。
+模型副本能分摊不同请求，主 Agent 的长预填充和后续长报告仍由单个 TP2 实例完成。
+成功三子轮中，实际输出区间有重叠的子代理流，按轮计算平均 TPOT，TP4×1 为
+9.13、9.80、10.63 ms，TP2×2 为 12.68、12.87 ms。
+最长子代理块间停顿分别为 491.20 ms 和 317.21 ms。
+
+固定主请求晚 7 秒到达的冷混跑，两档都使用一个账号和相同的 128K + 3×32K 输入，
+四条均实际输出 2048。TP4×1 全批 55.84 秒，短请求 TPOT 中位数 21.18 ms。
+TP2×2 全批 75.56 秒，短请求中位数 15.88 ms，其中与长请求共用副本的一条为 32.63 ms。
+两副本各最多运行两条。两档网关均未堆积，路由排队字段最大分别为 5.3、4.6 ms。
+引擎 KV 峰值分别为约 7.0% 和两副本的 4.9%、11.4%，均无抢占。
+
+TP4×1 的长历史 Fork 样本为 49225 输入、48256 缓存命中，完整工作流 99.11 秒。
+TP2×2 的对应样本为 47269 输入、46592 命中，工作流耗时 123.01 秒。
+四卡直连另通过了 141270 输入的 Fork，命中 8320，完整工作流 211.24 秒。
+Fork 的耗时取决于实际继承量及缓存命中，两轮用例的命中比例差别很大。
+四卡长会话测试观测到 `compaction/start`、`summary`、`end`，压缩前实际输入
+最高 230215。续接后召回两处事实，任务耗时 65.29 秒。
+
+### Turbo 长输出与资源取舍
+
+同一 TP4 Graph 引擎在 GPU 0、1、6、7 上完成两条容量用例。均实际生成到上限，
+`finish_reason=length`，前、中、尾证据正确，每卡峰值 65086 MiB。
+
+| 输入 | 实际输出 | 总窗口 | 冷 TTFT | TPOT | 完整耗时 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 196608 | 8192 | 204800 | 31.78 s | 11.45 ms | 125.56 s |
+| 245760 | 16384 | 262144 | 43.97 s | 12.36 ms | 246.52 s |
+
+近满窗同时有两种验收。261888 + 256 用于比较最大输入的首响，245760 + 16384 用于
+验证完整输出预算。自然任务另记录完成标记以及实际生成长度。
+
+以相同的 `synthesis192-extended` 合成审计、196608 输入、16384 输出上限、关闭思考和
+`temperature=0` 对照了自然生成。三轮皆冷前缀且自然停止，三处证据、全部标题及完成标记正确。
+
+| 配置 | 实际输出 | 冷 TTFT | 完整耗时 | 判定正确 |
+| --- | ---: | ---: | ---: | ---: |
+| TP4，诊断配置 | 12683 | 31.77 s | 176.60 s | 223/224 |
+| TP4，原生参数复测 | 12683 | 31.92 s | 176.67 s | 223/224 |
+| TP2，对照 | 13635 | 57.59 s | 291.67 s | 224/224 |
+
+该审计用例的四卡逐条校验未通过。窗口容量、API 和 DSH 功能验收单独通过。
+两卡配置适合继续复用已验的严格审计流程。
+
+正式 `start turbo` 使用原来的 18038 端口、模型 ID 和密钥。已验健康检查、鉴权、非流式、
+SSE、工具参数与结果回传，以及 Off、Low、Medium、High 四档思考。重复启动收到停服提示。
+正常调度上限为 4 运行加 4 排队，满载返回 503，取消后引擎恢复 0/0。
+`restart graph` 实际恢复 GPU 0、1 的 TP2，重新通过 API 烟测，随后停服并释放显存。
+DSH 渲染后的本地长输出、子任务及在线 provider 均可见。正式日常命令见 [README](../../README.md#四卡-turbo)。
+
+Turbo 使用 TP4、`FULL_DECODE_ONLY`、4 个运行席位、8192 批 token 和 1664 长预填充
+分块。相对普通 TP2，单请求短解码提升约 49%，接近满窗的冷首响下降约 46%。
+四卡约占 254 GiB 显存，八卡约占 509 GiB。TP8 适合有八张空闲卡且优先压低
+冷长请求 TTFT 的场合。四卡已取得大部分短窗交互收益，还能与默认共享 `tp2x2` 错开 GPU。
+MTP3 的短窗收益和长窗退化使它更适合独立实验。
+
+当前限制还包括 A100 的 BF16 计算、长历史 KV 读取和每层跨卡同步。框架侧可另测降低长历史
+推测验证开销的路径，或在独立环境验证不同 Attention 内核及 KV 格式。保留 256K 取证、
+工具和长输出的通过条件。需要原生 FP8 Tensor Core 的路线要使用支持该精度的 GPU，
+例如 Hopper，并在相应推理框架上复验。 [NVIDIA 精度与硬件支持矩阵](https://docs.nvidia.com/deeplearning/transformer-engine/support_matrix.html)
+
+### 复现本轮单用户对照
+
+在项目根目录使用空闲 GPU。以下脚本为各档建立临时 overlay，端口和密钥与日常服务隔离。
+每次只启动选择的档位。执行 TP8 前确认八张卡都可用。
+
+```bash
+cd /mnt/data2/yxj/LLM_infer
+infer_python=/mnt/data2/yxj/conda/envs/infer/bin/python
+trial_dir=$(mktemp -d /tmp/qwen-turbo.XXXXXX)
+"$infer_python" -B - "$trial_dir" <<'PY'
+from pathlib import Path
+import sys
+import yaml
+
+run = Path(sys.argv[1])
+groups = {1: [6], 2: [2, 3], 4: [0, 1, 4, 5], 8: list(range(8))}
+for tp, gpus in groups.items():
+    cfg = {
+        "service": {"name": f"qwen-turbo-study-tp{tp}", "gpus": gpus,
+                    "key-file": str(run / "api.key")},
+        "engine": {"port": 18300 + tp, "tensor-parallel-size": tp},
+    }
+    (run / f"tp{tp}.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+PY
+
+overlay="$trial_dir/tp4.yaml"
+./scripts/serve_qwen.sh --overlay "$overlay" start
+./scripts/serve_qwen.sh --overlay "$overlay" status
+```
+
+显示就绪后执行。第一条用于预热。比较 MTP3 时把归档中的
+`speculative-config` 合入临时 overlay 的 `engine`，保持请求参数和实际输出量相同。
+[归档 MTP3 参数](../../configs/archive/experiments/vllm-mtp3.yaml)
+
+```bash
+bench=( "$infer_python" -B scripts/bench_qwen_api.py --overlay "$overlay"
+        --output "$trial_dir/api.jsonl" )
+"${bench[@]}" --group 8192
+"${bench[@]}" --group 8192 --output-tokens 2048 --full-output --warm --repeats 3
+"${bench[@]}" --group 32768 --group 131072 --output-tokens 4096 --full-output --warm
+"${bench[@]}" --group 261888 --output-tokens 256 --full-output --warm --repeats 3
+"${bench[@]}" --group 8192 --group 8192,8192 --group 8192,8192,8192,8192 \
+  --output-tokens 1024 --full-output
+"${bench[@]}" --group 131072,32768,32768,32768 --output-tokens 2048 \
+  --full-output --warm --long-after-short
+
+"$infer_python" -B scripts/bench_qwen_dsh.py --overlay "$overlay" --children 3 \
+  --output "$trial_dir/dsh.jsonl"
+./scripts/serve_qwen.sh --overlay "$overlay" stop
+```
+
+同卡数副本比较复用 `serve_cluster.sh`。复制 [cluster.yaml](../../configs/cluster.yaml)
+到临时目录，使用独立名称与闲置回环端口，设 `max-inflight: 4`、
+`default-user-parallel: 4`，定义 `[[2,3,4,5]]` 和 `[[2,3],[4,5]]` 两档，
+为该实验创建一个并发上限为 4 的测试账号，以私有文件提供密钥。
+各档就绪后用同一工作负载，切换档位前停止临时集群。
+
+```bash
+"$infer_python" -B scripts/bench_qwen_api.py multi \
+  --config "$trial_dir/cluster.yaml" --keys "$trial_dir/accounts.json" \
+  --workload configs/bench-long.yaml --output "$trial_dir/replicas.jsonl" \
+  --scenario turbo-agent1 --scenario turbo-agent3 --scenario turbo-agent3 \
+  --scenario turbo-agent3 --scenario turbo-fork32 --scenario turbo-mix
+```
 
 ## 复现单实例性能
 

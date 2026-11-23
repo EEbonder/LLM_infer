@@ -46,6 +46,22 @@ cd /path/to/your/project
 需要换卡时，主配置中的 `service.gpus` 张数应与 `tensor-parallel-size` 一致。
 [vllm.yaml](configs/vllm.yaml) · [本地 DSH 补丁](configs/dsh-qwen.patch.yml)
 
+### 四卡 Turbo
+
+GPU 0、1、6、7 空闲时，可用 Turbo 加快长上下文和子 Agent 任务。Turbo 使用 TP4 CUDA
+Graph，与默认共享 `tp2x2` 的 GPU 错开。GPU 有冲突时启动命令会提示占用。
+已有单用户服务时，等在途任务结束，执行 `./scripts/serve_qwen.sh stop` 后再启动。
+
+```bash
+./scripts/serve_qwen.sh start turbo
+./scripts/serve_qwen.sh status
+```
+
+`status` 显示 Turbo、TP4、GPU、262144 总窗口和 16384 输出上限。就绪后，到项目目录
+按上面的方式运行 `dsh_qwen.sh`，继续使用「Qwen 本地 256K」。
+切回两卡默认配置用 `./scripts/serve_qwen.sh restart graph`。用完执行
+`./scripts/serve_qwen.sh stop`。 [Turbo 实测](docs/experiments.md#单用户-turbo)
+
 ## 课题组共享服务
 
 日常 4～6 位活跃用户采用 `tp2x2`，GPU 2、3 和 4、5 各运行一个副本。

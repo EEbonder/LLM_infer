@@ -1,6 +1,8 @@
 """在私有临时工作区驱动安装版 DSH 的真实工具和多轮会话。"""
 
+import argparse
 import asyncio
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -12,8 +14,9 @@ from time import perf_counter
 
 import yaml
 
-from dsh_qwen_config import REMOTE_KEY_ENV, REMOTE_PRESET, render_remote_connection
-from qwen_service import ROOT, load_config
+from dsh_qwen import render_patch
+from dsh_qwen_config import PRESET, REMOTE_KEY_ENV, REMOTE_PRESET, render_remote_connection
+from qwen_service import CONFIG, ROOT, Service, api_key, base_url, check_api, load_config
 
 
 def fixture(workspace: Path, user: int):
@@ -40,7 +43,7 @@ def fixture(workspace: Path, user: int):
     )
 
 
-def configure_dsh(run: Path, executable: str, url: str, compact: bool, engine):
+def configure_dsh(run: Path, executable: str, url: str, spec, engine, direct):
     # DSH 会更新 profile 的入口文件。只读复用已安装依赖，其他状态放在临时目录。
     source = Path(os.getenv("DSH_HOME") or Path.home() / ".dsh") / "profiles" / "dsh-tui"
     target = run / "home/profiles/dsh-tui"
@@ -51,15 +54,26 @@ def configure_dsh(run: Path, executable: str, url: str, compact: bool, engine):
     if (source.parent / "node_modules").is_dir():
         (target.parent / "node_modules").symlink_to((source.parent / "node_modules").resolve(), target_is_directory=True)
 
-    cfg = {"engine": engine, "dsh": load_config()["dsh"]}
-    patch = yaml.safe_load(render_remote_connection(cfg, run, url, executable))
+    children = spec.get("children", 2)
+    dsh = (direct or load_config())["dsh"]
+    if not 1 <= children <= dsh["max-active-subagents"]:
+        raise ValueError("基准子 Agent 数须在本地工作配置的上限以内")
+    if direct:
+        cfg = direct | {"dsh": dsh | {"max-active-subagents": children}}
+        patch = yaml.safe_load(render_patch(cfg, run))
+    else:
+        if "children" in spec:
+            dsh = dsh | {"remote-max-active-subagents": children}
+        patch = yaml.safe_load(render_remote_connection({"engine": engine, "dsh": dsh}, run, url, executable))
     route = next(row["config"] for row in patch if row["id"] == "agent-default-model")
     patch.extend([
         {"id": "dsh-tui", "disabled": True},
         {"id": "llm-deepseek", "config": {"apiKeyEnv": "QWEN_BENCH_NO_CLOUD", "baseURL": "http://127.0.0.1:1/v1"}},
         {"insert": [
             {"id": "qwen-dsh-workload", "name": (ROOT / "tests/fixtures/dsh_workload.mjs").as_uri(),
-             "config": {"compact": compact, "route": route, "preset": REMOTE_PRESET}},
+             "config": {"compact": spec.get("compact", False), "children": children,
+                        "forkHistory": spec.get("fork_history", 0), "route": route,
+                        "preset": PRESET if direct else REMOTE_PRESET}},
         ]},
     ])
     path = run / "patch.yml"
@@ -67,8 +81,8 @@ def configure_dsh(run: Path, executable: str, url: str, compact: bool, engine):
     return path
 
 
-async def dsh_work(url, key, user, spec, rows, workflows, *, engine):
-    executable = shutil.which("dsh")
+async def dsh_work(url, key, user, spec, rows, workflows, *, engine, direct=None):
+    executable = shutil.which(str(Path(direct["dsh"]["executable"]).expanduser()) if direct else "dsh")
     if not executable:
         workflows.append({"user": user, "source": "dsh-sdk", "complete": False, "error": "dsh_not_installed",
                           "elapsed_s": 0})
@@ -78,12 +92,13 @@ async def dsh_work(url, key, user, spec, rows, workflows, *, engine):
         workspace = run / "workspace"
         workspace.mkdir()
         fixture(workspace, user)
-        patch = configure_dsh(run, executable, url, spec.get("compact", False), engine)
+        patch = configure_dsh(run, executable, url, spec, engine, direct)
         result_path = run / "result.jsonl"
         env = os.environ | {
             "DSH_HOME": str(run / "home"), "DSH_TUI_SESSION_ROOT": str(run / "sessions"),
             "DSH_TELEMETRY_DISABLED": "1", "DSH_PERMISSION_MODE": "workspace-write",
-            REMOTE_KEY_ENV: key, "QWEN_BENCH_NO_CLOUD": "test-fixture",
+            ("QWEN_LOCAL_API_KEY" if direct else REMOTE_KEY_ENV): key,
+            "QWEN_BENCH_NO_CLOUD": "test-fixture",
             "DEEPSEEK_API_KEY": "test-fixture", "DEEPSEEK_BASE_URL": "http://127.0.0.1:1/v1",
             "QWEN_BENCH_RESULT": str(result_path), "QWEN_BENCH_DSH": str(Path(executable).resolve()),
             "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""),
@@ -121,3 +136,58 @@ async def dsh_work(url, key, user, spec, rows, workflows, *, engine):
             "complete": bool(final.get("complete") and process.returncode == 0),
             "exit_code": process.returncode, **({"error": "dsh_process_failed"} if not final else {}),
         })
+
+
+async def run_direct(args):
+    from bench_qwen_api import read_metrics, summarize_engine
+    from bench_qwen_workload import samples
+    from qwen_service import api_client
+
+    cfg = Service(load_config(args.config, args.overlay)).active_config()
+    check_api(cfg)
+    spec = {"children": args.children, "fork_history": args.fork_history, "compact": args.compact}
+    rows, workflows = [], []
+    started = datetime.now().astimezone().isoformat(timespec="seconds")
+    with api_client(cfg, timeout=5) as client:
+        before, old_buckets = read_metrics(client)
+        try:
+            await asyncio.wait_for(
+                dsh_work(base_url(cfg) + "/v1", api_key(cfg), 0, spec, rows, workflows,
+                         engine=cfg["engine"], direct=cfg),
+                timeout=args.timeout,
+            )
+        except TimeoutError:
+            if not workflows:
+                workflows.append({"complete": False, "error": "scenario_deadline"})
+        after, new_buckets = read_metrics(client)
+    for row in rows:
+        row["chunk_gap_ms"] = samples(row.pop("_gaps"))
+    delta = {name: after[name] - before.get(name, 0)
+             for name in after if name.endswith(("_total", "_sum", "_count"))}
+    data = {
+        "label": args.label, "started_at": started, "gpus": cfg["service"]["gpus"],
+        "tp": cfg["engine"]["tensor-parallel-size"], **spec, "requests": rows, "workflows": workflows,
+        "metrics_delta": delta, "engine_histograms": summarize_engine(delta, old_buckets, new_buckets),
+    }
+    with args.output.open("a") as out:
+        print(json.dumps(data, ensure_ascii=False), file=out)
+    print(args.label, workflows, flush=True)
+    return int(not workflows[0]["complete"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=CONFIG)
+    parser.add_argument("--overlay", type=Path)
+    parser.add_argument("--children", type=int, choices=(1, 2, 3), default=3)
+    parser.add_argument("--fork-history", type=int, choices=(0, 32768, 131072), default=0,
+                        help="Fork 前添加的合成历史大小，实际输入以服务端为准")
+    parser.add_argument("--compact", action="store_true")
+    parser.add_argument("--timeout", type=float, default=360)
+    parser.add_argument("--label")
+    parser.add_argument("--output", type=Path, required=True)
+    return asyncio.run(run_direct(parser.parse_args()))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

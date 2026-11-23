@@ -19,32 +19,38 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "configs/vllm.yaml"
+TURBO_OVERLAY = ROOT / "configs/vllm-turbo.yaml"
 TMUX = ["tmux", "-L", "llm-infer", "-f", "/dev/null"]
 
 
 def load_config(path=CONFIG, overlay=None, mode=None):
     cfg = yaml.safe_load(Path(path).read_text())
-    if overlay:
+    for supplement in (TURBO_OVERLAY if mode == "turbo" else None, overlay):
+        if not supplement:
+            continue
         # 实验覆盖文件按节替换参数，保留稳定服务的基础配置。
-        for section, values in yaml.safe_load(Path(overlay).read_text()).items():
+        for section, values in yaml.safe_load(Path(supplement).read_text()).items():
             cfg.setdefault(section, {}).update(values)
     if mode == "eager":
         cfg["engine"]["enforce-eager"] = True
         cfg["engine"].pop("compilation-config", None)
-    elif mode == "graph":
+    elif mode in ("graph", "turbo"):
         cfg["engine"]["enforce-eager"] = False
         cfg["engine"]["compilation-config"] = yaml.safe_load(CONFIG.read_text())["engine"]["compilation-config"]
     return cfg
 
 
-def inference_mode(engine):
+def inference_mode(engine, profile=None):
     if engine.get("enforce-eager"):
-        return "Eager"
-    compilation = engine.get("compilation-config")
-    graph = compilation.get("cudagraph_mode") if isinstance(compilation, dict) else None
-    if graph == "NONE":
-        return "CUDA Graph 关闭"
-    return f"CUDA Graph ({graph})" if graph else "自动"
+        mode = "Eager"
+    else:
+        compilation = engine.get("compilation-config")
+        graph = compilation.get("cudagraph_mode") if isinstance(compilation, dict) else None
+        if graph == "NONE":
+            mode = "CUDA Graph 关闭"
+        else:
+            mode = f"CUDA Graph ({graph})" if graph else "自动"
+    return f"{profile} · {mode}" if profile else mode
 
 
 def base_url(cfg):
@@ -168,7 +174,7 @@ class Service:
 
     def start(self):
         if self.running():
-            raise ValueError(f"{self.name} 已启动，请先查看 status")
+            raise ValueError(f"{self.name} 已启动。请查看 status，待任务结束后先执行 stop")
         service, engine = self.cfg["service"], self.cfg["engine"]
         model = (ROOT / service["model"]).resolve()
         if not (model / "config.json").is_file():
@@ -199,7 +205,7 @@ class Service:
         cmd = shlex.join([sys.executable, "-B", __file__, "_run", str(self.snapshot)])
         subprocess.run(TMUX + ["new-session", "-d", "-s", self.name, "exec " + cmd], check=True)
         print(f"已启动 {self.name} · GPU {indices} · TP {len(indices)} · "
-              f"{inference_mode(engine)} · {base_url(self.cfg)}/v1")
+              f"{inference_mode(engine, service.get('profile'))} · {base_url(self.cfg)}/v1")
         print(f"日志 {log}")
 
     def gpu(self):
@@ -245,12 +251,17 @@ class Service:
                 print(f"{self.name} 尚未启动")
             return
         cfg = self.last_run()["config"]
-        mode = inference_mode(cfg["engine"])
+        engine, service = cfg["engine"], cfg["service"]
+        mode = inference_mode(engine, service.get("profile"))
+        generation = engine.get("override-generation-config")
+        output = generation.get("max_new_tokens") if isinstance(generation, dict) else None
+        limits = f" · 输出上限 {output} tokens" if output is not None else ""
+        devices = f"GPU {service['gpus']} · TP {engine['tensor-parallel-size']}"
         try:
             model = check_api(cfg)
-            print(f"就绪 · {model['id']} · {model['max_model_len']} tokens · {mode}")
+            print(f"就绪 · {model['id']} · {model['max_model_len']} tokens{limits} · {mode} · {devices}")
         except (ValueError, OSError, httpx.HTTPError) as exc:
-            print(f"启动中 · {mode} · API 尚未就绪 · {exc}")
+            print(f"启动中 · {mode} · {devices} · API 尚未就绪 · {exc}")
         self.gpu()
 
     def logs(self, follow):
@@ -284,7 +295,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     modes = ("graph", "eager")
     sub.add_parser("start", help="启动服务，日常默认 CUDA Graph").add_argument(
-        "mode", choices=modes, nargs="?", help="省略时使用主配置的模式"
+        "mode", choices=(*modes, "turbo"), nargs="?", help="省略时使用主配置的模式"
     )
     sub.add_parser("restart", help="重启服务并切换模式").add_argument("mode", choices=modes)
     sub.add_parser("stop", help="停服并释放显存")

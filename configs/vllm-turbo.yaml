@@ -1,0 +1,6 @@
+# 四卡单用户模式使用共享 tp2x2 之外的 GPU。
+service:
+  profile: Turbo
+  gpus: [0, 1, 6, 7]
+engine:
+  tensor-parallel-size: 4

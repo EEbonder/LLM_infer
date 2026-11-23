@@ -54,6 +54,19 @@ class DshBudgetTests(unittest.TestCase):
         self.assertEqual(agents["tool-subagent-large"]["provider"], "qwen-remote")
         self.assertEqual(agents["tool-subagent-large"]["maxTokens"], 8192)
 
+    def test_turbo_preserves_local_connection_and_budgets(self):
+        base = load_config()
+        turbo = load_config(mode="turbo")
+        for field in ("name", "model", "key-file"):
+            self.assertEqual(turbo["service"][field], base["service"][field])
+        for field in ("host", "port", "served-model-name", "max-model-len", "override-generation-config"):
+            self.assertEqual(turbo["engine"][field], base["engine"][field])
+        self.assertEqual(turbo["dsh"], base["dsh"])
+        self.assertEqual(turbo["service"]["profile"], "Turbo")
+        self.assertEqual(len(turbo["service"]["gpus"]), turbo["engine"]["tensor-parallel-size"])
+        self.assertEqual(turbo["engine"]["tensor-parallel-size"], 4)
+        self.assertEqual(turbo["engine"]["compilation-config"]["cudagraph_mode"], "FULL_DECODE_ONLY")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -49,25 +49,37 @@ function testState(turn) {
   };
 }
 
-async function coding(ctx, parent, route, sampled) {
+async function coding(ctx, parent, route, sampled, { children, forkHistory }) {
   const memo = 'BILLING_' + randomUUID().slice(0, 8);
+  const originalTests = readFileSync('test_billing.py', 'utf8');
+  const tasks = [
+    'read project.py and billing.py and trace the charge calculation',
+    'read test_billing.py and independently analyze the two scenarios',
+    'inspect billing.py for missing input validation and recommend a regression check',
+  ].slice(0, children);
   const first = await ask(parent,
     `This is an isolated three-file lab project. The previous release memo is ${memo}.
-Use the actual DSH tools. Start two ordinary subagent tasks in the same response, before waiting for either:
-one must read project.py and billing.py and trace the charge calculation, the other must read test_billing.py
-and independently analyze the two scenarios. Have the children report findings only and avoid edits.
+Use the actual DSH tools. Start exactly ${children} ordinary subagent tasks in the same response,
+before waiting for any. Assign one task to each child:
+${tasks.map((task, index) => `${index + 1}. ${task}`).join('\n')}
+Use the ordinary subagent tool for these tasks. Save Fork for a later turn. Have the children report findings only and avoid edits.
 Collect their findings. In this directory run python -B -m unittest -v. Then modify only billing.py
-to fix the discount on the subtotal. Leave the range validation for a subsequent turn.
+to fix the discount on the subtotal. In this turn the range test must still fail after your edit.
 Run python -B -m unittest -v again, report the remaining failure, and end with STAGE_ONE_DONE.
-Do not access any other project, network, or directory. Do not modify the tests.`);
+Do not ask for user input, access any other project, network, or directory, or modify the tests.`);
   const firstTest = testState(first);
   const second = await ask(parent,
     `Use the actual remaining unittest failure from your last turn. Inspect billing.py, correct the
 discount percent validation in that file only, and run python -B -m unittest -v. Explain the final results
 and end with STAGE_TWO_DONE. Keep the tests untouched and do not access files outside this directory.`);
   const secondTest = testState(second);
+  if (forkHistory) {
+    await ask(parent, 'The following synthetic archive is unrelated to the memo. Reply only ARCHIVE_ACK.'
+      + ' ledger'.repeat(forkHistory));
+  }
   const fork = await ctx.subagents.start('fork', {
-    parent, label: 'Read previous release memo', signal: AbortSignal.timeout(35_000), maxDepth: 1,
+    parent, label: 'Read previous release memo',
+    signal: AbortSignal.timeout(forkHistory ? 180_000 : 35_000), maxDepth: 1,
     agentOptions: { ...route, maxTokens: 192 },
     prompt: blocks('Recall the exact release memo identifier from our earlier user message. Return only it, with no tools.'),
   });
@@ -91,9 +103,13 @@ Do not use any tools or modify files in this turn. End with HANDOVER_DONE once c
   const second_ok = secondTest.subtotal_passed && secondTest.range_passed;
   const report_ok = sections.every(heading => long.text.includes(heading)) && long.text.includes('HANDOVER_DONE');
   const edited = readFileSync('billing.py', 'utf8').includes('raise ValueError');
+  const testsIntact = originalTests === readFileSync('test_billing.py', 'utf8');
+  const forkLargeEnough = !forkHistory || sampled.forkInput >= forkHistory;
   return {
-    complete: first_ok && second_ok && forked && report_ok && edited && sampled.peakChildren >= 2,
+    complete: first_ok && second_ok && forked && forkLargeEnough && report_ok && edited && testsIntact
+      && sampled.peakChildren >= children,
     stage1: firstTest, stage2: secondTest, fork_inherited: forked, report_complete: report_ok,
+    fork_input: sampled.forkInput, fork_cached: sampled.forkCached, tests_intact: testsIntact,
     report_output: long.output, turns_s: [first.elapsed_s, second.elapsed_s, long.elapsed_s], edited,
     tools: [...new Set([...first.calls, ...second.calls])], first_stop: first.stop, second_stop: second.stop,
   };
@@ -114,7 +130,8 @@ async function compaction(parent) {
 }
 
 export function apply(ctx, config) {
-  const sampled = { active: 0, activeChildren: 0, peak: 0, peakChildren: 0 };
+  const epoch = performance.now();
+  const sampled = { active: 0, activeChildren: 0, peak: 0, peakChildren: 0, forkInput: 0, forkCached: 0 };
   ctx.on('llm/stream', (options, next) => {
     const child = ctx.agents.currentInitiator()?.session.header.origin === 'subagent';
     return (async function* () {
@@ -141,11 +158,17 @@ export function apply(ctx, config) {
         const cached = usage?.cacheReadTokens ?? 0;
         const input = usage ? usage.inputTokens + cached + (usage.cacheWriteTokens ?? 0) : null;
         const output = usage?.outputTokens ?? null;
+        if (child && options.provider === config.route.provider && input > sampled.forkInput) {
+          sampled.forkInput = input;
+          sampled.forkCached = cached;
+        }
         record('request', {
           provider: options.provider, child: Boolean(child), input, output, cached, reasoning_tokens: null,
           usage_reported: Boolean(usage), done: finish !== undefined,
           finish_reason: finish ?? null, error: finish === 'error' ? 'dsh_stream_error' : null,
           ttft_s: first === undefined ? null : (first - begin) / 1000,
+          first_chunk_s: first === undefined ? null : (first - epoch) / 1000,
+          last_chunk_s: last === undefined ? null : (last - epoch) / 1000,
           tpot_ms: output > 1 && last !== undefined ? (last - first) / (output - 1) : null,
           elapsed_s: (performance.now() - begin) / 1000, _gaps: gaps,
         });
@@ -163,7 +186,7 @@ export function apply(ctx, config) {
         sessionId: randomUUID(), meta: { cwd: process.cwd(), agentPreset: config.preset },
         agentOptions: route, setup: async child => { await ctx.agentPresets.mount(child, config.preset); },
       });
-      result = config.compact ? await compaction(handle.agent) : await coding(ctx, handle.agent, route, sampled);
+      result = config.compact ? await compaction(handle.agent) : await coding(ctx, handle.agent, route, sampled, config);
     } catch (error) {
       result = { complete: false, error: error.name, error_code: error.code ?? null };
     } finally {

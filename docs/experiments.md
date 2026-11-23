@@ -20,6 +20,19 @@ Graph + MTP3 在 8K 达到 6.44 ms/token，满窗口则为 58.19 ms/token。
 TP4 Graph 将满窗口冷 TTFT 降至 48.03 秒，需四张卡。日常保留 TP2 Graph。
 初次 256K、Graph 捕获、调度分块、草稿接受率与 DSH 结果见[推理优化报告](experiments/inference-optimization.md)。
 
+## 单用户 Turbo
+
+`serve_qwen.sh start turbo` 使用 GPU 0、1、6、7 和 TP4 `FULL_DECODE_ONLY`。
+8K / 2048 的冷 Decode 中位数是 113.10 tokens/s，日常 TP2 为 76.04，八卡纯 Graph 为 135.34。
+同口径最快的短任务对照为八卡加 MTP3，三次中位数 218.82 tokens/s。
+近满窗的冷 TTFT，四卡三次中位数为 48.00 秒，八卡为 28.14 秒。四卡通过了 245760 输入加
+16384 实际输出。同四卡经相同网关测试，TP4 通过三次主 Agent 加三子 Agent 流程，中位数
+89.86 秒。两个 TP2 副本通过两次，耗时 117.72、150.44 秒。四卡保留了日常长窗口所需的
+纯 Graph 路径，四卡 MTP3 在 8K 有收益，32K 和 128K 已出现退化。
+相同的 192K 自然审计用例中，TP4 两次均为 223/224，两卡对照为 224/224。
+[单用户完整对照](experiments/inference-optimization.md#单用户-turbo-性能上限) ·
+[本轮 JSONL](experiments/single-user-turbo-20261123.jsonl)
+
 ## 共享拓扑与短输出
 
 TP2×2 的四人、六人普通批次分别在 6.3 和 12.1 秒完成。六人模拟 Agent 批次 18.1 秒，
