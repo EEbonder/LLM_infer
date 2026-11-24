@@ -87,8 +87,7 @@ FP8 KV 的后端、缩放与长距离准确性留待单独验证。
 初次 Eager 启动约 145 秒，重启约 55 秒。上表中的早期 Graph 对照与后续重复试验使用不同批次。
 TP1 的满窗容量通过，冷 TTFT 171.78 秒超过 120 秒目标。初次验收只估算了 TP8 缓存，实测见
 [单用户 Turbo 性能上限](#单用户-turbo-性能上限)。
-[1M 归档配置](../../configs/archive/experiments/vllm-1m.experimental.yaml) 已检查 TP4 + YaRN、
-独立端口 18039、模型名和 DSH 路由；百万上下文容量、取证和速度待实测。
+[Qwen 百万上下文](#qwen-百万上下文) 记录独立 YaRN 实例的容量、准确性和 Agent 实测。
 
 ## 单实例推理优化
 
@@ -524,6 +523,122 @@ bench=( "$infer_python" -B scripts/bench_qwen_api.py --overlay "$overlay"
   --scenario turbo-agent1 --scenario turbo-agent3 --scenario turbo-agent3 \
   --scenario turbo-agent3 --scenario turbo-fork32 --scenario turbo-mix
 ```
+
+## Qwen 百万上下文
+
+### 设置与资源预算
+
+以日常 FP8 权重、BF16 全注意力 KV、FP32 DeltaNet 递归状态和 `FULL_DECODE_ONLY` 为基线。
+只有独立的 1M 实例通过 `hf-overrides.text_config.rope_parameters` 启用静态 YaRN。扩展倍率 4，
+原位置数 262144，保留原有 mRoPE 和旋转维度。对外窗口 1,000,000 包含模板、输入和输出。
+原生 256K 仍用原始模型配置。 [Qwen 模型卡](https://huggingface.co/Qwen/Qwen3.8-27B-FP8#best-practices) ·
+[vLLM 官方配方](https://recipes.vllm.ai/Qwen/Qwen3.8-27B)
+
+本机 vLLM 0.34.0，PyTorch 2.14.0+cu130，Transformers 5.22.2，NCCL 2.30.7。
+8×A100-SXM4 80 GiB，SM80，任意两张之间均为 NV12。按 16 层全注意力、4 KV 头、每头 256 维、
+BF16 的 K/V 计算，百万 token 共需约 61.04 GiB 的全注意力缓存。TP2 约 30.52 GiB/卡，
+TP4 约 15.26 GiB/卡。TP8 每卡至少一个 KV 头，复制部分头后仍为约 15.26 GiB/卡。
+48 层 Gated DeltaNet 的一个逻辑检查点总有效数据约 146.8 MiB，实际池还涉及分页对齐、多检查点、
+激活与 Graph 空间，容量以引擎日志为准。 [vLLM 混合 KV 管理](https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager/)
+
+TP2 原生服务启动日志为 14.17 GiB/卡权重，KV 池 1,504,478 tokens。TP4 1M 的权重
+约 7.23 GiB/卡，Graph Capture 约 0.08 GiB/卡，实测引擎 KV 池 3,528,973 tokens。
+这些数字反映池的容纳能力，调度仍使用 `max-num-seqs=1`，GPU 进程占用包含预分配。
+冷运行期间，对 TP4 一次读取进程组 `smaps_rollup` 的 PSS 合计约 10.1 GiB。
+999,744-token 合成请求在本地 tokenizer 校准后的 JSON 大小约 2.09 MiB。
+
+### 验收口径
+
+- 容量测试使用固定预算的 SSE 请求，核对服务端 usage 和窗口边界。每组先用独立 cache salt 冷测，
+  再用相同请求和 salt 热测。首字包含客户端 JSON 编码与传输。TPOT 是首尾流式事件跨度除以实际输出减一。
+- 准确性测试比较前、中、尾三处独立编码。关联台账另核对三处记录共同决定的余额，输出按实际
+  `finish_reason`、推理 token 和答案计量。
+- DSH SDK 用临时 Python 项目执行读文件、子 Agent、修复、跑测试、Fork、交接与自动压缩。
+  DSH 单独配置长模式的首段空闲超时，主路由声明 1,000,000，总窗口 90% 为自动压缩阈值，
+  普通子 Agent 仍用 65,536。服务器回环验收和 Windows 桌面版验收分别记录。
+
+### TP4 分档容量和取证
+
+| 配置 | 输入 + 输出 | 冷 TTFT（s） | 热 TTFT（s） | 热命中（tokens） | 冷 TPOT（ms） | 冷 KV 池峰值 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| TP2 原生回归 | 261888 + 256 | 87.805 | 1.055 | 261248 | 18.006 | 17.54% |
+| TP4 YaRN | 261888 + 256 | 47.941 | 0.878 | 261248 | 10.941 | 7.58% |
+| TP4 YaRN | 524288 + 256 | 143.228 | 1.677 | 524160 | 13.358 | 15.02% |
+| TP4 YaRN | 786432 + 256 | 284.893 | 2.402 | 786240 | 18.848 | 22.41% |
+| TP4 YaRN | 900000 + 256 | 360.436 | 2.833 | 899392 | 17.493 | 25.60% |
+| TP4 YaRN | 999744 + 256 | 434.605 | 3.083 | 999232 | 20.212 | 28.41% |
+| TP8 YaRN | 999744 + 256 | 240.632 | 3.097 | 999488 | 18.140 | 26.42% |
+
+各行各执行一次冷测和热测。服务端报告的 token 计数与目标一致，冷测命中 0，所有请求均通过前中尾
+取证且无 KV 抢占。TP4 每卡峰值约 65,092 MiB（63.57 GiB，含预分配的缓存池）。
+满窗口冷预填充约 7 分 15 秒，热前缀可大幅缩短等待。常用 256K 的服务仍按原生配置启动。
+
+TP8 同配方把首次等待缩短 44.6%，引擎 KV 池为 3,789,191 tokens，每卡峰值 65,154 MiB。
+两组热前缀的首字都约 3.1 秒。冷预填充占用约 1,738 GPU 秒（TP4）和 1,925 GPU 秒（TP8）。
+日常独立 1M 入口选 TP4。验证 TP8 时使用独立临时覆盖文件，将 GPU 改为 0–7、TP 改为 8，
+用端口 18041 和独立 tmux 服务名。两组沿用相同的 YaRN、KV、预填充批量和单活动序列设置，
+单请求容量对照使用原归档的总在途上限 2。
+
+### 跨位置台账与长输出
+
+TP4 在 983,616 输入和 16,384 输出预算下执行资产台账核对。开头给出初始数量，中部按路由选择增量，
+末尾按测试记录选择核销并提供一条应忽略的干扰记录。冷热两轮都返回三处正确编号及精确余额。
+两轮均自然结束，实际输出 4415 tokens，其中 845 为推理。冷、热首字 422.21、3.04 秒，
+TPOT 为 20.80、20.81 ms。热请求命中 983,424 tokens。输出还包括交接说明和测试代码草案。
+自动判分覆盖编号和余额，代码执行正确性由下方独立 DSH 工作流验收。
+
+### DSH 长流与排队
+
+归档初始的 1 条执行、1 条等待在父子 Agent 同时提交时产生 503。更新后的 1 条执行、3 条等待通过
+满队列 503、取消等待项和运行项、恢复生成与队列归零的验收。
+
+长模式的 DSH 超时设置之外，本机 Node v24.21.0 的 HTTP body 在约 301 秒无字节时触发
+`UND_ERR_BODY_TIMEOUT`。310 秒回环 SSE 对照中，`qwen_sse.keepalive` 每 15 秒发一条 SSE 注释，
+客户端收到 20 条心跳及最终事件。以引擎产生的首个有效内容计 TTFT，心跳不参与统计。
+
+本机 Pi-ai 用最近一次 usage 加上新增消息的粗估长度分配输出。新增文本按四字符/token 估计，
+另保留 4096 tokens。原合成历史的 ` ledger` 实际每次重复为一个 token、七个字符，
+导致模型收到 874,878 输入后被客户端限制到 1 输出。改用经本地 tokenizer 校验的四字符填充后，
+同样的 860,000-token 新增量在夹具中可保留 8192 输出预算。真实长文档的估算误差仍随文本而变，
+分多轮追加时客户端可以利用上轮服务端 usage。
+
+压缩夹具完整通过，用时 515.90 秒。第三轮实际输入 928,748 tokens，命中 850,304，首字 58.27 秒。
+观测到 `compaction/start`、`compaction/summary`、`compaction/end`。续轮输入为 468,937，
+没有命中原前缀，首字 119.32 秒，准确找回两个早期案号。压缩后的首次请求可能重新预填充。
+
+临时 Python 项目的工作流完整通过，用时 479.17 秒。两个普通子 Agent 参与分析，父 Agent
+复现测试失败，分两轮修复折扣金额和输入检查，最终两项单元测试通过，原测试文件字节不变。
+父请求导入长历史时用 874,439 输入，首字 341.10 秒。Fork 用 874,645 输入，命中 874,432，
+首字 3.24 秒，准确取回早期发布编号。交接报告实际输出 3857 tokens。
+整组无队列拒绝和 KV 抢占。在途流可重叠，推理按一个运行席位排队。
+
+2026-11-24 完成双模型改动后，用同一日常 Qwen 主配置启动隔离的 TP2 网关回归。Chat Completions、
+Responses、SSE、工具回传、思考、超窗拒绝与鉴权均通过。后端实际按 261,888 输入加 256 输出完成
+原生窗口取证，冷 TTFT 87.80 秒，TPOT 17.92 毫秒，峰值 65,066 MiB/卡。实例停服后确认释放 GPU，
+记录为 `qwen-256k-regression`。[本轮脱敏 JSONL](qwen-million-20261123.jsonl)
+
+### 复现
+
+从项目根目录启动 [1M 配置](../../configs/vllm-long.yaml)，看到 `health` 就绪后在 `infer` 环境运行。
+
+```bash
+./scripts/serve_qwen.sh --long start
+./scripts/serve_qwen.sh --long health
+overlay=configs/vllm-long.yaml
+python -B scripts/bench_qwen_api.py --overlay "$overlay" --group 261888 --group 524288 \
+  --group 786432 --group 900000 --group 999744 --full-output --warm --output /tmp/qwen-capacity.jsonl
+python -B scripts/bench_qwen_api.py --overlay "$overlay" --group 983616 --output-tokens 16384 \
+  --linked-ledger --reasoning-effort medium --warm --output /tmp/qwen-ledger.jsonl
+python -B scripts/smoke_qwen_api.py --overlay "$overlay"
+python -B scripts/smoke_qwen_api.py --overlay "$overlay" --scheduler
+python -B scripts/bench_qwen_dsh.py --overlay "$overlay" --children 2 --fork-history 860000 \
+  --timeout 1500 --output /tmp/qwen-long-dsh.jsonl
+python -B scripts/bench_qwen_dsh.py --overlay "$overlay" --compact --timeout 1600 \
+  --output /tmp/qwen-long-dsh.jsonl
+./scripts/serve_qwen.sh --long stop
+```
+
+[本轮脱敏 JSONL](qwen-million-20261123.jsonl) 保留容量、台账、工具工作流和故障对照。
 
 ## 复现单实例性能
 

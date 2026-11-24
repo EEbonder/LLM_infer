@@ -1,13 +1,17 @@
-# Qwen3.8-27B-FP8 本地工作后端
+# LLM_infer 本地工作后端
 
-两种入口都服务 `qwen3.8-27b-fp8`，模型总窗口为 262144 tokens。DSH 日常主路由用 8K 输出预算，
+日常单用户、Turbo 和共享网关服务 `qwen3.8-27b-fp8`，总窗口为 262144 tokens。DSH 日常主路由用 8K 输出预算，
 长任务可选 16K。服务器启动脚本使用现有 Conda `infer` 环境和本地 FP8 权重。
-共享网关将同一 API 的请求分给两个 vLLM 副本。以下是默认 Base URL。[依赖清单](requirements.txt)
+Qwen 共享网关将同一 API 的请求分给两个 vLLM 副本。DeepSeek V4.1 Flash 使用独立运行时和原生
+1,048,576-token 窗口，按需使用八张卡。以下是默认 Base URL。[依赖清单](requirements.txt)
 
 | 使用场景 | 地址 | 默认 GPU | 从哪里开始 |
 | --- | --- | --- | --- |
 | 在 A100 服务器上运行 DSH | `http://127.0.0.1:18038/v1` | 0、1 | [日常使用](#日常使用) |
-| 多人共享，在 Windows 上运行 DSH | `http://127.0.0.1:18050/v1` | 2、3 和 4、5 | [启动共享网关](#课题组共享服务) · [Windows 接入](#windows-接入) |
+| Qwen 多人共享 | `http://127.0.0.1:18050/v1` | 2、3 和 4、5 | [启动共享网关](#课题组共享服务) · [Windows 接入](#windows-接入) |
+| Qwen 单用户百万上下文 | `http://127.0.0.1:18039/v1` | 0、1、2、3 | [百万上下文](#百万上下文) |
+| DeepSeek V4.1 Flash 单用户 | `http://127.0.0.1:18042/v1` | 0–7 | [DeepSeek 启停](#deepseek-v41-flash) |
+| DeepSeek V4.1 Flash 共享 | `http://127.0.0.1:18052/v1` | 0–7 | [DeepSeek 共享网关](#deepseek-共享网关) |
 
 ## 日常使用
 
@@ -61,6 +65,80 @@ Graph，与默认共享 `tp2x2` 的 GPU 错开。GPU 有冲突时启动命令会
 按上面的方式运行 `dsh_qwen.sh`，继续使用「Qwen 本地 256K」。
 切回两卡默认配置用 `./scripts/serve_qwen.sh restart graph`。用完执行
 `./scripts/serve_qwen.sh stop`。 [Turbo 实测](docs/experiments.md#单用户-turbo)
+
+### 百万上下文
+
+需要处理超出 256K 的工作时，使用独立的 TP4 YaRN 实例。启动前确认 GPU 0、1、2、3 空闲。
+此配置与日常单用户、Turbo 和默认共享拓扑有 GPU 重叠。先在各自的 `status` 中查看状态，
+待在途工作结束后再操作需要切换的服务。
+
+```bash
+cd /mnt/data2/yxj/LLM_infer
+./scripts/serve_qwen.sh --long start
+./scripts/serve_qwen.sh --long status
+./scripts/serve_qwen.sh --long health
+```
+
+看到 `qwen3.8-27b-fp8-1m` 和 `1000000 tokens` 后，进入实际工作目录启动 DSH。
+
+```bash
+cd /path/to/your/project
+/mnt/data2/yxj/LLM_infer/scripts/dsh_qwen.sh --long
+```
+
+在模型菜单选「Qwen 本地 1M」。一百万是总预算，包含工具、历史与输出。普通子 Agent 使用 64K。
+此模式同时容纳一条运行请求和三条等待请求。TP4 在接近满窗的冷测中首字约 7 分 15 秒，
+命中同一长前缀时约 3 秒。调整或压缩历史可能重新预填充。
+
+查看日志和显存用 `./scripts/serve_qwen.sh --long logs -f`、`./scripts/serve_qwen.sh --long gpu`。
+用完执行 `./scripts/serve_qwen.sh --long stop`。切回 256K 时再执行日常的 `./scripts/serve_qwen.sh start`。
+[1M 配置](configs/vllm-long.yaml) · [实测与复现](docs/experiments/inference-optimization.md#qwen-百万上下文)
+
+## DeepSeek V4.1 Flash
+
+模型 ID 为 `deepseek-v4.1-flash-1017`。一台服务器上用八张 A100 按需运行，启动前查看 Qwen
+单用户、1M 和共享服务的状态，等任务完成后停掉占卡的自有服务。用 `nvidia-smi` 确认八卡空闲。
+启动器检查至少 320 GiB 可用 RAM，为权重加载和 Engram Offload 留出空间。
+
+```bash
+cd /mnt/data2/yxj/LLM_infer
+./scripts/serve_qwen.sh --deepseek start
+./scripts/serve_qwen.sh --deepseek status
+```
+
+真实权重加载通常约 3–5 分钟。在 `status` 显示就绪后执行 `./scripts/serve_qwen.sh --deepseek health`。
+到要工作的目录运行 `/mnt/data2/yxj/LLM_infer/scripts/dsh_qwen.sh --deepseek`，选择「DeepSeek V4.1
+Flash 本地」。主路由总预算 1,048,576、日常输出 8192，普通子任务为 64K 总窗口、4096 输出预算。
+
+| 操作 | 命令 |
+| --- | --- |
+| 日常 Graph | `./scripts/serve_qwen.sh --deepseek start` |
+| 单用户 Turbo，启用 DSpark | `./scripts/serve_qwen.sh --deepseek start turbo` |
+| 切换到 Eager 或切回 Graph | `./scripts/serve_qwen.sh --deepseek restart eager` 或 `./scripts/serve_qwen.sh --deepseek restart graph` |
+| 跟踪日志或检查显存 | `./scripts/serve_qwen.sh --deepseek logs -f` 或 `./scripts/serve_qwen.sh --deepseek gpu` |
+| 停止并释放八卡 | `./scripts/serve_qwen.sh --deepseek stop` |
+
+切换前等在途请求和子任务结束。Graph 的满窗冷请求实测首 token 约 59 秒，解码约 129 tokens/s。
+Turbo 对短任务提速更大，满窗实测曾出现约 1 秒的流式停顿。用完后先停止 DeepSeek，再执行原来的
+Qwen 启动命令恢复所需模式。权重、独立环境及对照见[DeepSeek 配置](configs/vllm-deepseek.yaml) · [实验结果](docs/experiments/deepseek-v41-flash.md)。
+
+### DeepSeek 共享网关
+
+先确认八卡空闲。共享模式加载同一份权重，用纯 Decode Graph 和两个同时推理席位。
+网关独立管理个人密钥，每人最多两条在途请求，全局最多八条，排队上限 120 秒。
+日常建议同时两位用户进行持续任务。仓库提供的远程 DSH preset 允许一个活动子 Agent。
+使用桌面版时也从一个子 Agent 开始，大批长文档尽量错开。
+
+```bash
+./scripts/serve_cluster.sh --deepseek start
+./scripts/serve_cluster.sh --deepseek status
+./scripts/serve_cluster.sh --deepseek keys add student01
+```
+
+在可信渠道将个人密钥交给对应用户。查看日志用 `./scripts/serve_cluster.sh --deepseek logs node-0 -f`，
+查看显存用 `./scripts/serve_cluster.sh --deepseek gpu`。状态中运行和排队均归零后执行
+`./scripts/serve_cluster.sh --deepseek stop`。网关仅在本机回环地址监听，Windows 通过 SSH 隧道连接。
+[共享配置](configs/cluster-deepseek.yaml) · [对照实测](docs/experiments/deepseek-v41-flash.md)
 
 ## 课题组共享服务
 
@@ -127,7 +205,56 @@ ssh.exe -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 127.0.0.1
 保持隧道窗口开启。左边的 `18050` 是 Windows 端口。若本地端口已占用，可把左边改为
 `28050`，并在以下命令中使用 `http://127.0.0.1:28050/v1`。右边的 `18050` 对应服务器网关。
 
-### 安装并启动本机 DSH
+### DeepSeek Harness 桌面版
+
+在 Windows 的 DeepSeek Harness 中打开「设置 → 模型 → 添加模型提供商」，选择「自定义模型 API」。
+共享服务经上述 SSH 隧道接入，填写以下字段并保存。[Harness 模型配置](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.zh.md#添加自定义模型-api)
+
+| 字段 | 共享 Qwen |
+| --- | --- |
+| Provider ID | `qwen-a100`，已有远程配置可继续使用它原来的 ID |
+| Base URL | `http://127.0.0.1:18050/v1` |
+| 协议 | OpenAI Chat Completions（`openai-completions`） |
+| API Key | 服务管理员通过共享网关签发的个人密钥 |
+| 模型 ID | `qwen3.8-27b-fp8` |
+| 上下文与输出 | `262144`，日常输出预算 `8192`，按需设为 `16384` |
+
+新建会话，在输入框右下角的模型选择器选远程 Qwen。原有在线 DeepSeek 仍可在选择器中使用。
+如果连接的是自己的四卡 Turbo，SSH 转发的服务器端口及 Base URL 改用 `18038`，
+API Key 用该单用户实例的密钥。日常服务和 Turbo 使用同一个模型 ID。
+
+若服务器已启动百万上下文，用同一个 SSH 别名打开独立隧道。
+
+```powershell
+ssh.exe -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 127.0.0.1:18039:127.0.0.1:18039 $SshTarget
+```
+
+新增自定义提供商，Base URL 填 `http://127.0.0.1:18039/v1`，模型 ID 填 `qwen3.8-27b-fp8-1m`，
+窗口填 `1000000`，输出预算可从 `8192` 开始，密钥用单用户实例的密钥。
+长流式请求需要客户端允许超过五分钟的预填充等待，服务器和 Windows 的验收范围见[实验总览](docs/experiments.md#网络与客户端验收)。
+
+若服务器启动的是 DeepSeek V4.1 Flash 单用户服务，另外打开一个 PowerShell 窗口并沿用同一个 SSH 别名。
+
+```powershell
+$SshTarget = '你的A100-SSH别名'
+ssh.exe -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 127.0.0.1:18042:127.0.0.1:18042 $SshTarget
+```
+
+在桌面版新增自定义模型提供商，建议 ID 为 `deepseek-flash-a100`。Base URL 填 `http://127.0.0.1:18042/v1`，
+选 OpenAI Chat Completions，填单用户密钥（服务器 `~/.config/llm-infer/deepseek-v41-api.key`），
+模型 ID 填 `deepseek-v4.1-flash-1017`，总窗口填 `1048576`，输出预算从 `8192` 开始，输入类型选择文本。
+在新会话右下角选相应模型，先用默认思考配置确认流式回答，再用下方临时项目验收工具和代码修改。
+已有远程 Qwen 和在线 DeepSeek 仍在各自菜单项中。桌面端连通、工具、推理档位和长会话需在 Windows 验收。
+[桌面端自定义提供商字段](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.zh.md#添加自定义模型-api)
+
+连接 DeepSeek 共享网关时，用下面的隧道和管理员签发的个人密钥。模型 ID、协议和窗口和上面的单用户入口相同。
+若同时保留两套接入配置，共享提供商可命名为 `deepseek-flash-shared` 并将 Base URL 填为 `http://127.0.0.1:18052/v1`。
+
+```powershell
+ssh.exe -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 127.0.0.1:18052:127.0.0.1:18052 $SshTarget
+```
+
+### 可选 DSH 终端客户端
 
 本机需要 `dsh`、`dsh-tui` profile、Node.js 和 Python 3。服务器验收版本是 DSH `0.1.5-rc.1`
 和 TUI `0.14.0`。可用 `dsh --version` 和 `node --version` 核对，TUI 版本见状态栏。

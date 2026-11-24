@@ -1,0 +1,13 @@
+# 在 DeepSeek 的单序列 Graph 基础上加入固定长度 DSpark。
+service:
+  profile: DeepSeek V4.1 Flash Turbo
+engine:
+  compilation-config:
+    mode: 0
+    cudagraph_mode: FULL_DECODE_ONLY
+    cudagraph_capture_sizes: [1, 6]
+    cudagraph_num_of_warmups: 1
+  speculative-config:
+    method: dspark
+    num_speculative_tokens: 5
+    enable_adaptive_verification: false

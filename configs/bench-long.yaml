@@ -180,6 +180,28 @@ tasks:
     target: 2048
     budget: 2048
 
+  # DeepSeek 共享压力用例使用原生 tokenizer 计数。
+  brief: &deepseek_brief
+    input: 4096
+    target: 512
+    budget: 512
+    sections: [Checks]
+    instructions: >-
+      After the exact JSON, write a short inventory verification guide under a Checks heading.
+      Include two concrete Python regression checks and their expected results.
+  audit128-brief:
+    <<: *deepseek_brief
+    input: 131072
+    instructions: >-
+      After the exact JSON, summarize the archive validation contract under a Checks heading.
+      Include three concise regressions tied to the beginning, middle and end.
+  native-check:
+    input: 1048320
+    target: 256
+    budget: 256
+    sections: []
+    instructions: Return the three codes as JSON followed by a single release check.
+
 scenarios:
   script8:
     jobs: [script8]
@@ -327,3 +349,38 @@ scenarios:
     jobs: [script8]
     cancel_after: 7
     deadline: 35
+  # DeepSeek 共享用例按场景名显式选择，保持原 Qwen 矩阵入口。
+  brief1:
+    jobs: [brief]
+    opt_in: true
+    deadline: 150
+  brief2:
+    jobs: [brief, brief]
+    opt_in: true
+    deadline: 300
+  brief4:
+    jobs: [brief, brief, brief, brief]
+    opt_in: true
+    deadline: 420
+  cancel:
+    jobs: [script8]
+    cancel_after: 7
+    opt_in: true
+    deadline: 35
+  mixed-128k:
+    jobs: [audit128-brief, brief, brief, brief]
+    arrivals_s: [4, 0, 0.4, 0.8]
+    opt_in: true
+    deadline: 420
+  mixed-native:
+    jobs: [native-check, brief, brief, brief]
+    arrivals_s: [4, 0, 0.4, 0.8]
+    opt_in: true
+    force_output: true
+    deadline: 650
+  agent-and-peer:
+    jobs: [script8]
+    dsh: 1
+    children: 1
+    opt_in: true
+    deadline: 950

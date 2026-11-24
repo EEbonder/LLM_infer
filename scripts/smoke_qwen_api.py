@@ -45,7 +45,8 @@ async def check_scheduler(cfg):
     engine = cfg["engine"]
     active = engine["max-num-seqs"]
     capacity = engine["max-num-queued-reqs"]
-    assert active >= 2 and capacity - active >= 2, "验收需要至少两个运行席位和两个等待席位"
+    queued = capacity - active
+    assert active >= 1 and queued >= 1, "验收需要至少一个运行席位和一个等待席位"
     body = {
         "model": model_name(cfg), "stream": True, "temperature": 0, "ignore_eos": True,
         "max_tokens": 4096,
@@ -85,16 +86,21 @@ async def check_scheduler(cfg):
             tasks.extend(asyncio.create_task(hold(i)) for i in range(active))
             await wait_counts(active, 0)
             tasks.extend(asyncio.create_task(hold(i)) for i in range(active, capacity))
-            await wait_counts(active, capacity - active)
+            await wait_counts(active, queued)
             extra = await client.post("/v1/chat/completions", json={**body, "stream": False,
                                                                    "max_tokens": 1})
             assert extra.status_code == 503, f"队列已满预期 503，实际 {extra.status_code}"
 
             await cancel(tasks[-1])  # 此任务是在所有运行席位满时提交的。
-            await wait_counts(active, capacity - active - 1)
+            queued -= 1
+            await wait_counts(active, queued)
+            if queued == 0:
+                tasks[-1] = asyncio.create_task(hold(capacity - 1))
+                queued = 1
+                await wait_counts(active, queued)
             checkpoint = output_events[1]
             await cancel(tasks[0])
-            await wait_counts(active, capacity - active - 2)
+            await wait_counts(active, queued - 1)
             async with asyncio.timeout(10):
                 while output_events[1] <= checkpoint:
                     await asyncio.sleep(0.1)
@@ -221,17 +227,19 @@ def main():
             parser.error("网关使用回环 HTTP 或 HTTPS Base URL，以 /v1 结尾")
         url = url.removesuffix("/v1")
         check_auth(url)
-        key = os.getenv("QWEN_REMOTE_API_KEY") or getpass("个人 Qwen API Key：")
+        cfg = load_config(args.config, args.overlay)
+        key = os.getenv("QWEN_REMOTE_API_KEY") or getpass("个人 API Key：")
         with httpx.Client(base_url=url, headers={"Authorization": "Bearer " + key},
                           timeout=120, trust_env=False) as client:
             registry = client.get("/v1/models")
             registry.raise_for_status()
-            expected = "qwen3.8-27b-fp8"
+            expected = model_name(cfg)
             model = next(m for m in registry.json()["data"] if m["id"] == expected)
-            assert model["max_model_len"] == 262144
+            window = cfg["engine"]["max-model-len"]
+            assert model["max_model_len"] == window
             for internal in ("/metrics", "/health", "/v1/internal", "/v1/completions"):
                 assert client.get(internal).status_code == 404
-            print(f"网关鉴权、路由隔离与窗口通过 · {expected} · 262144 tokens", flush=True)
+            print(f"网关鉴权、路由隔离与窗口通过 · {expected} · {window} tokens", flush=True)
             if args.responses:
                 check_responses(client, expected)
             else:

@@ -5,4 +5,5 @@ transformers==5.22.2
 PyYAML==6.0.3
 httpx==0.28.1
 starlette==1.10.0
+sse-starlette==3.7.0
 uvicorn==0.54.0

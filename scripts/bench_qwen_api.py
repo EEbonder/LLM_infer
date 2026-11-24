@@ -115,6 +115,18 @@ def speculative_metrics(delta):
     }
 
 
+def load_tokenizer(cfg: dict):
+    model_path = ROOT / cfg["service"]["model"]
+    mode = cfg["engine"].get("tokenizer-mode", "auto")
+    if mode == "auto":
+        from transformers import AutoTokenizer
+
+        return AutoTokenizer.from_pretrained(model_path, local_files_only=True)
+    from vllm.tokenizers import get_tokenizer
+
+    return get_tokenizer(str(model_path), tokenizer_mode=mode, local_files_only=True)
+
+
 def token_length(tokenizer, messages, tools=None, effort=None):
     options = {"enable_thinking": effort is not None}
     if effort:
@@ -128,7 +140,7 @@ def token_length(tokenizer, messages, tools=None, effort=None):
 
 
 def make_case(tokenizer, target, seed, corpus, output_tokens=256, task=None, *, tools=None, effort=None,
-              reserve=500):
+              reserve=500, linked_ledger=False):
     rng = random.Random(seed)
     values = [str(rng.randrange(100000, 999999)) for _ in range(3)]
     # 三段不同的代码填充避免将同一段内容反复复制。标记位于开头、中间和结尾。
@@ -144,8 +156,36 @@ def make_case(tokenizer, target, seed, corpus, output_tokens=256, task=None, *, 
         "Start the answer with a JSON object with keys route, test, release in that order. "
         "Copy the numeric values exactly. "
     )
+    expected = dict(zip(("route", "test", "release"), values))
+    opening, middle, closing = (
+        f"Primary registry ROUTE_CODE = {values[0]}.",
+        f"Validated tests TEST_CODE = {values[1]}.",
+        f"Release record RELEASE_CODE = {values[2]}.",
+    )
+    if linked_ledger:
+        original, moved, written_off = rng.sample(range(20, 100), 3)
+        opening += f" The selected calibration asset starts with {original} units."
+        middle += f" Route {values[0]} added {moved} units against this test record."
+        closing += (
+            f" Test {values[1]} authorizes a write-off of {written_off} units in this release. "
+            "A separate maintenance release wrote off 17 units on another asset."
+        )
+        question += (
+            "Add an integer remaining to the JSON. Reconcile the selected asset by applying only "
+            "the route's addition and the release write-off for its test record. "
+        )
+        expected["remaining"] = str(original + moved - written_off)
     if task:
         question += f"After the JSON, {task}\n"
+    elif linked_ledger and output_tokens > 256:
+        question += (
+            "After the JSON, write a reconciliation handover for the asset. Explain the evidence "
+            "chain and excluded adjustment, then give a complete Python unittest module for "
+            "reconcile(initial_units, changes, route, test). Each change has a signed quantity, route "
+            "and test ID. Include the selected asset's exact values as a regression and cases for "
+            "mismatched IDs, duplicate entries, zero balance, invalid quantities and rollback. "
+            "Give the assumptions, expected results and how to verify the ledger after corrections.\n"
+        )
     elif output_tokens > 256:
         question += (
             "After the JSON, write a Python pytest module for a parse_endpoint(text) function "
@@ -157,11 +197,15 @@ def make_case(tokenizer, target, seed, corpus, output_tokens=256, task=None, *, 
         )
     else:
         question += "Output just the JSON.\n"
-    prefix = question + f"\nPrimary registry ROUTE_CODE = {values[0]}.\n" + blocks[0]
-    prefix += f"\nValidated tests TEST_CODE = {values[1]}.\n" + blocks[1]
-    tail = f"\nRelease record RELEASE_CODE = {values[2]}.\nStart with the JSON containing the three codes."
+    prefix = question + f"\n{opening}\n" + blocks[0]
+    prefix += f"\n{middle}\n" + blocks[1]
+    tail = f"\n{closing}\nStart with the JSON containing the three codes."
+    if linked_ledger:
+        tail += " Include the reconciled remaining amount in that same JSON."
     if task:
         tail += " Then complete the task described at the start."
+    elif linked_ledger and output_tokens > 256:
+        tail += " Then write the requested reconciliation handover and unit tests."
     elif output_tokens > 256:
         tail += " Then write the requested pytest module."
     messages = [{"role": "user", "content": prefix + tail}]
@@ -177,7 +221,7 @@ def make_case(tokenizer, target, seed, corpus, output_tokens=256, task=None, *, 
     actual = token_length(tokenizer, messages, tools, effort)
     if actual != target:
         raise ValueError(f"验证题长度期望 {target}，实际 {actual}")
-    return messages, dict(zip(("route", "test", "release"), values)), uuid.uuid4().hex
+    return messages, expected, uuid.uuid4().hex
 
 
 def compare_evidence(answer, expected):
@@ -270,7 +314,7 @@ class ChatStream:
 
 
 def request(cfg, case, *, wait=None, fill_output=False, output_tokens=256, epoch=None,
-            first_token=None, wait_for=()):
+            first_token=None, wait_for=(), effort=None):
     messages, expected, salt = case
     if wait:
         wait.wait()
@@ -286,8 +330,10 @@ def request(cfg, case, *, wait=None, fill_output=False, output_tokens=256, epoch
                 "model": model_name(cfg), "messages": messages, "cache_salt": salt,
                 "stream": True, "stream_options": {"include_usage": True},
                 "max_tokens": output_tokens, "temperature": 0,
-                "chat_template_kwargs": {"enable_thinking": False},
+                "chat_template_kwargs": {"enable_thinking": effort is not None},
             }
+            if effort:
+                body["chat_template_kwargs"]["reasoning_effort"] = effort
             if fill_output:
                 body.update(min_tokens=output_tokens, ignore_eos=True)
             with client.stream("POST", "/v1/chat/completions", json=body) as stream:
@@ -311,7 +357,7 @@ def request(cfg, case, *, wait=None, fill_output=False, output_tokens=256, epoch
     }
 
 
-def run_group(cfg, cases, fill_output=False, budgets=None, long_after_short=False):
+def run_group(cfg, cases, fill_output=False, budgets=None, long_after_short=False, *, effort=None):
     done = Event()
     peak_memory = {}
     peak_metrics = {}
@@ -345,7 +391,7 @@ def run_group(cfg, cases, fill_output=False, budgets=None, long_after_short=Fals
                     pool.submit(
                         request, cfg, case, wait=barrier, fill_output=fill_output,
                         output_tokens=budgets[i], epoch=start, first_token=ready[i],
-                        wait_for=ready[1:] if long_after_short and i == 0 else (),
+                        wait_for=ready[1:] if long_after_short and i == 0 else (), effort=effort,
                     )
                     for i, case in enumerate(cases)
                 ]
@@ -383,15 +429,16 @@ def main():
     parser.add_argument("--output-tokens", type=int, default=256,
                         help="输出上限。接近窗口上限时自动减至剩余预算，至少预留 256")
     parser.add_argument("--repeats", type=int, default=1, help="每组重复次数，每轮冷测使用独立前缀盐")
+    parser.add_argument("--linked-ledger", action="store_true", help="检验跨前、中、尾记录的台账核算")
+    parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh"),
+                        help="用指定思考强度测试长输出")
     parser.add_argument("--long-after-short", action="store_true",
                         help="组内首条长请求在其余请求开始输出后发出")
     parser.add_argument("--label", help="写入 JSONL 的测试配置名称")
     parser.add_argument("--output", type=Path, help="带实测指标的 JSONL 文件")
     args = parser.parse_args()
     cfg = Service(load_config(args.config, args.overlay)).active_config()
-    from transformers import AutoTokenizer
-
-    tokenizer = AutoTokenizer.from_pretrained(ROOT / cfg["service"]["model"], local_files_only=True)
+    tokenizer = load_tokenizer(cfg)
     groups = [list(map(int, group.split(","))) for group in
               (args.group or ["32768", "65536", "131072", "196608", "245760", "261888"])]
     if args.repeats < 1 or args.output_tokens < 256:
@@ -412,11 +459,14 @@ def main():
         group_id = int.from_bytes(blake2s(str(group).encode(), digest_size=4).digest(), "big")
         for repetition in range(1, args.repeats + 1):
             seed = args.seed + group_id + repetition - 1
-            cases = [make_case(tokenizer, length, seed + i, corpus, budget)
+            cases = [make_case(tokenizer, length, seed + i, corpus, budget,
+                               effort=args.reasoning_effort, linked_ledger=args.linked_ledger,
+                               reserve=800 if args.linked_ledger else 500)
                      for i, (length, budget) in enumerate(zip(group, budgets))]
             for cache in (("cold", "warm") if args.warm else ("cold",)):
                 started = datetime.now().astimezone().isoformat(timespec="milliseconds")
-                result = run_group(cfg, cases, args.full_output, budgets, args.long_after_short)
+                result = run_group(cfg, cases, args.full_output, budgets, args.long_after_short,
+                                   effort=args.reasoning_effort)
                 passed = all(
                     r["status"] == 200 and r["done"] and not r["error"] and r["evidence"]
                     and r["input"] == target and (cache != "cold" or r["cached"] == 0)
@@ -425,6 +475,7 @@ def main():
                 )
                 result.update({
                     "label": args.label, "cache": cache, "targets": group, "seed": seed,
+                    "linked_ledger": args.linked_ledger, "reasoning_effort": args.reasoning_effort,
                     "started_at": started,
                     "repetition": repetition, "pass": passed, "output_budgets": budgets,
                     "start_policy": "short_first" if args.long_after_short else "barrier",

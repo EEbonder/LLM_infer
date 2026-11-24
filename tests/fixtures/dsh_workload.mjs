@@ -49,7 +49,7 @@ function testState(turn) {
   };
 }
 
-async function coding(ctx, parent, route, sampled, { children, forkHistory }) {
+async function coding(ctx, parent, route, sampled, { children, forkHistory, forkTimeoutMs }) {
   const memo = 'BILLING_' + randomUUID().slice(0, 8);
   const originalTests = readFileSync('test_billing.py', 'utf8');
   const tasks = [
@@ -74,12 +74,13 @@ discount percent validation in that file only, and run python -B -m unittest -v.
 and end with STAGE_TWO_DONE. Keep the tests untouched and do not access files outside this directory.`);
   const secondTest = testState(second);
   if (forkHistory) {
+    // Pi-ai 对新消息按四字符/token 估算。合成历史让估值与模型 tokenizer 对齐。
     await ask(parent, 'The following synthetic archive is unrelated to the memo. Reply only ARCHIVE_ACK.'
-      + ' ledger'.repeat(forkHistory));
+      + ' lot'.repeat(forkHistory));
   }
   const fork = await ctx.subagents.start('fork', {
     parent, label: 'Read previous release memo',
-    signal: AbortSignal.timeout(forkHistory ? 180_000 : 35_000), maxDepth: 1,
+    signal: AbortSignal.timeout(forkHistory ? forkTimeoutMs : 35_000), maxDepth: 1,
     agentOptions: { ...route, maxTokens: 192 },
     prompt: blocks('Recall the exact release memo identifier from our earlier user message. Return only it, with no tools.'),
   });
@@ -115,13 +116,18 @@ Do not use any tools or modify files in this turn. End with HANDOVER_DONE once c
   };
 }
 
-async function compaction(parent) {
+async function compaction(parent, { contextWindow, compactionRatio }) {
   const facts = ['713526', '915247'];
+  // 两次积累历史后越过服务配置的压缩阈值，最后用新一轮验证摘要保留信息。
+  const size = Math.floor(contextWindow * (compactionRatio + 0.02));
+  const old = Math.floor(size * 0.50);
+  const recent = Math.floor(size * 0.415);
   const first = await ask(parent, 'Case OLD=' + facts[0] + '. Only respond ACK_OLD. Ignore capacity fixture data.'
-    + ' pad'.repeat(121500));
+    + ' pad'.repeat(old));
   const next = await ask(parent, 'Case NEW=' + facts[1] + '. Only respond ACK_NEW. Keep the old value.'
-    + ' slot'.repeat(100000));
-  const threshold = await ask(parent, 'No new values. Recall OLD and NEW. No tools.' + ' record'.repeat(19800));
+    + ' lot'.repeat(recent));
+  const threshold = await ask(parent, 'No new values. Recall OLD and NEW. No tools.'
+    + ' tag'.repeat(size - old - recent));
   const resume = await ask(parent, 'List the exact two case values you can verify from the earlier conversation. No tools.');
   const events = [...first.compaction, ...next.compaction, ...threshold.compaction, ...resume.compaction];
   const recalled = facts.every(fact => resume.text.includes(fact));
@@ -186,7 +192,9 @@ export function apply(ctx, config) {
         sessionId: randomUUID(), meta: { cwd: process.cwd(), agentPreset: config.preset },
         agentOptions: route, setup: async child => { await ctx.agentPresets.mount(child, config.preset); },
       });
-      result = config.compact ? await compaction(handle.agent) : await coding(ctx, handle.agent, route, sampled, config);
+      result = config.compact
+        ? await compaction(handle.agent, config)
+        : await coding(ctx, handle.agent, route, sampled, config);
     } catch (error) {
       result = { complete: false, error: error.name, error_code: error.code ?? null };
     } finally {

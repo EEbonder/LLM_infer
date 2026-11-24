@@ -1,0 +1,10 @@
+# 共享 worker 的解码席位与运行时显存预算。
+engine:
+  max-num-seqs: 2
+  max-num-queued-reqs: 5
+  gpu-memory-utilization: 0.80
+  compilation-config:
+    mode: 0
+    cudagraph_mode: FULL_DECODE_ONLY
+    cudagraph_capture_sizes: [1, 2]
+    cudagraph_num_of_warmups: 1

@@ -1,0 +1,4 @@
+# 真实权重原生 1M 验收时的 Eager 和显存参数。
+engine:
+  enforce-eager: true
+  gpu-memory-utilization: 0.87

@@ -1,0 +1,30 @@
+# DeepSeek 独立共享网关，使用一个八卡 TP8 worker。
+name: deepseek-v41-shared
+state-dir: ~/.local/state/llm-infer
+default-profile: tp8
+backend-port-start: 18142
+startup-timeout: 1000
+
+gateway:
+  host: 127.0.0.1
+  port: 18052
+  max-inflight: 8
+  default-user-parallel: 2
+  body-timeout: 20
+  queue-timeout: 120
+  request-timeout: 1500
+  health-interval: 2
+  affinity-seconds: 900
+  affinity-slack: 1
+  max-body-mib: 12
+  responses: false
+
+models:
+  deepseek-v4.1-flash-1017: configs/vllm-deepseek.yaml
+
+model-overlays:
+  deepseek-v4.1-flash-1017: configs/vllm-deepseek-shared.yaml
+
+profiles:
+  tp8:
+    deepseek-v4.1-flash-1017: [[0, 1, 2, 3, 4, 5, 6, 7]]

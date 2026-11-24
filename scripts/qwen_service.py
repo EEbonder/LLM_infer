@@ -1,4 +1,4 @@
-"""Qwen API 的配置、tmux 启停、本地客户端共用入口。"""
+"""推理 API 的配置、tmux 启停和本地客户端共用入口。"""
 
 import argparse
 import csv
@@ -20,12 +20,19 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "configs/vllm.yaml"
 TURBO_OVERLAY = ROOT / "configs/vllm-turbo.yaml"
+LONG_OVERLAY = ROOT / "configs/vllm-long.yaml"
+DEEPSEEK_CONFIG = ROOT / "configs/vllm-deepseek.yaml"
+DEEPSEEK_TURBO_OVERLAY = ROOT / "configs/vllm-deepseek-turbo.yaml"
 TMUX = ["tmux", "-L", "llm-infer", "-f", "/dev/null"]
 
 
 def load_config(path=CONFIG, overlay=None, mode=None):
     cfg = yaml.safe_load(Path(path).read_text())
-    for supplement in (TURBO_OVERLAY if mode == "turbo" else None, overlay):
+    deepseek = Path(path).resolve() == DEEPSEEK_CONFIG
+    if deepseek and overlay == LONG_OVERLAY:
+        raise ValueError("--long 选择 Qwen 百万上下文实例，与 --deepseek 分开使用")
+    turbo = DEEPSEEK_TURBO_OVERLAY if deepseek else TURBO_OVERLAY
+    for supplement in (turbo if mode == "turbo" else None, overlay):
         if not supplement:
             continue
         # 实验覆盖文件按节替换参数，保留稳定服务的基础配置。
@@ -36,8 +43,20 @@ def load_config(path=CONFIG, overlay=None, mode=None):
         cfg["engine"].pop("compilation-config", None)
     elif mode in ("graph", "turbo"):
         cfg["engine"]["enforce-eager"] = False
-        cfg["engine"]["compilation-config"] = yaml.safe_load(CONFIG.read_text())["engine"]["compilation-config"]
+        if not deepseek:
+            cfg["engine"]["compilation-config"] = yaml.safe_load(CONFIG.read_text())["engine"]["compilation-config"]
     return cfg
+
+
+def add_service_config_arguments(parser):
+    configs = parser.add_mutually_exclusive_group()
+    configs.add_argument("--config", default=CONFIG, type=Path, help="指定主配置")
+    configs.add_argument("--deepseek", action="store_const", const=DEEPSEEK_CONFIG, dest="config",
+                         help="选择独立的 DeepSeek V4.1 Flash 实例")
+    overlays = parser.add_mutually_exclusive_group()
+    overlays.add_argument("--overlay", type=Path, help="叠加实验配置")
+    overlays.add_argument("--long", action="store_const", const=LONG_OVERLAY, dest="overlay",
+                          help="选择独立的 Qwen 百万上下文实例")
 
 
 def inference_mode(engine, profile=None):
@@ -89,6 +108,13 @@ def api_client(cfg, timeout=900):
 
 def model_name(cfg):
     return cfg["engine"]["served-model-name"][0]
+
+
+def engine_executable(cfg):
+    configured = cfg["service"].get("engine-executable")
+    if configured:
+        return (ROOT / Path(configured).expanduser()).resolve()
+    return Path(sys.executable).with_name("vllm")
 
 
 def check_api(cfg):
@@ -179,6 +205,9 @@ class Service:
         model = (ROOT / service["model"]).resolve()
         if not (model / "config.json").is_file():
             raise ValueError(f"找不到模型配置 {model}")
+        executable = engine_executable(self.cfg)
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise ValueError(f"找不到可执行的 vLLM {executable}")
         indices = service["gpus"]
         devices = gpu_info()
         if len(set(indices)) != len(indices) or len(indices) != engine["tensor-parallel-size"]:
@@ -188,6 +217,11 @@ class Service:
         busy = [pid for uuid, pid, _ in compute_processes() if uuid in selected]
         if busy:
             raise ValueError(f"GPU {indices} 已有计算进程 {busy}")
+        if ram_limit := service.get("min-available-ram-gib"):
+            memory = Path("/proc/meminfo").read_text().splitlines()
+            available_kib = int(next(line for line in memory if line.startswith("MemAvailable:")).split()[1])
+            if available_kib < ram_limit * 1024**2:
+                raise ValueError(f"可用主机内存为 {available_kib / 1024**2:.1f} GiB，此配置需要 {ram_limit} GiB")
         family, kind, proto, _, address = socket.getaddrinfo(
             engine["host"], engine["port"], type=socket.SOCK_STREAM
         )[0]
@@ -198,7 +232,8 @@ class Service:
         stamp = strftime("%Y%m%d-%H%M%S")
         log = self.directory / f"serve-{stamp}-{os.getpid()}.log"
         native = self.directory / "engine.yaml"
-        native.write_text(yaml.safe_dump(engine, sort_keys=False))
+        # vLLM 的 --middleware 是追加型参数，按项通过命令行传入。
+        native.write_text(yaml.safe_dump({k: v for k, v in engine.items() if k != "middleware"}, sort_keys=False))
         run = {"config": self.cfg, "model": str(model), "gpus": selected,
                "native": str(native), "log": str(log), "stopped": False}
         self.save_run(run)
@@ -276,11 +311,24 @@ def run_engine(snapshot):
         "VLLM_API_KEY": api_key(run["config"]),
         "HF_HUB_OFFLINE": "1",
     } | run["config"].get("engine-env", {})
+    middleware = run["config"]["engine"].get("middleware") or ()
+    if isinstance(middleware, str):
+        middleware = (middleware,)
+    if middleware:
+        paths = env.get("PYTHONPATH", "").split(os.pathsep)
+        scripts_dir = str(ROOT / "scripts")
+        if scripts_dir not in paths:
+            env["PYTHONPATH"] = os.pathsep.join([scripts_dir, *filter(None, paths)])
     with open(run["log"], "a") as log:
         os.dup2(log.fileno(), 1)
         os.dup2(log.fileno(), 2)
-    executable = str(Path(sys.executable).with_name("vllm"))
-    os.execve(executable, [executable, "serve", run["model"], "--config", run["native"]], env)
+    executable = engine_executable(run["config"])
+    if run["config"]["service"].get("engine-executable"):
+        env["PATH"] = os.pathsep.join(filter(None, (str(executable.parent), env.get("PATH"))))
+    command = [str(executable), "serve", run["model"], "--config", run["native"]]
+    for entry in middleware:
+        command.extend(("--middleware", entry))
+    os.execve(executable, command, env)
 
 
 def main():
@@ -289,8 +337,7 @@ def main():
         run_engine(sys.argv[2])
         return
     parser = argparse.ArgumentParser(prog="serve_qwen.sh", description=__doc__)
-    parser.add_argument("--config", type=Path, default=CONFIG, help="指定主配置")
-    parser.add_argument("--overlay", type=Path, help="叠加实验配置")
+    add_service_config_arguments(parser)
     parser.set_defaults(mode=None)
     sub = parser.add_subparsers(dest="command", required=True)
     modes = ("graph", "eager")
@@ -326,4 +373,4 @@ if __name__ == "__main__":
     try:
         main()
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError, httpx.HTTPError) as error:
-        sys.exit(f"Qwen 服务 · {error}")
+        sys.exit(f"推理服务 · {error}")

@@ -1,4 +1,4 @@
-"""两种 Qwen 接入共用的 DSH provider、子任务和会话摘要设置。"""
+"""本地和远程模型共用的 DSH provider、子任务和会话摘要设置。"""
 
 import hashlib
 import os
@@ -105,8 +105,10 @@ def make_work_preset(options, runtime, model, main, worker, large_route, limits,
     digest = hashlib.sha256(composition.encode()).hexdigest()[:12]
     root = runtime / f"presets-{digest}"
     publish(root / preset / "agent.cordis.yml", composition)
-    title = "Qwen 工作" if preset == PRESET else "远程 Qwen 工作"
-    publish(root / preset / "preset.yml", f"name: {title}\ndescription: Qwen 多 Agent 工作配置\n")
+    title = options.get("preset-title", "Qwen 工作" if preset == PRESET else "远程 Qwen 工作")
+    publish(root / preset / "preset.yml", yaml.safe_dump(
+        {"name": title, "description": f"{title}的多 Agent 工作配置"}, allow_unicode=True, sort_keys=False,
+    ))
     return root
 
 
@@ -126,28 +128,35 @@ def render_connection(options, runtime, model, url, context, server_output, key_
         worker: (options["worker-context"], min(options["worker-output"], server_output),
                  options["worker-compaction"]),
     }
-    display = {main: options.get("display-name", "Qwen 本地 256K"), worker: "Qwen 子任务"}
+    display = {
+        main: options.get("display-name", "Qwen 本地 256K"),
+        worker: options.get("worker-display-name", "Qwen 子任务"),
+    }
     large_route = main
     if large > daily:
         large_route = main + "-long"
         limits[large_route] = (context, large, options["compaction"])
         display[large_route] = options.get("long-display-name", "Qwen 本地长输出")
     providers = entries["llm-pi-ai"]["config"].setdefault("providers", {})
+    template_kwargs = {
+        "enable_thinking": {"$var": "thinking.enabled"},
+        "reasoning_effort": {"$var": "thinking.effort", "omitWhenOff": True},
+        **options.get("chat-template-kwargs", {"preserve_thinking": True}),
+    }
     for route, (window, output, _) in limits.items():
         providers[route] = {
             "displayName": display[route],
             "api": "openai-completions", "baseURL": url, "apiKeyEnv": key_env,
-            "streamIdleTimeoutMs": 300_000, "timeoutMs": 900_000, "reasoning": "off",
+            "streamIdleTimeoutMs": 1000 * options.get("stream-idle-timeout-s", 300),
+            "timeoutMs": 1000 * options.get("request-timeout-s", 900), "reasoning": "off",
             "retryPolicy": {"mode": "normal", "maxRetries": 1},
             "compat": {
                 "supportsDeveloperRole": False, "supportsStore": False, "maxTokensField": "max_tokens",
                 "thinkingFormat": "chat-template",
-                "chatTemplateKwargs": {"enable_thinking": {"$var": "thinking.enabled"},
-                                       "reasoning_effort": {"$var": "thinking.effort", "omitWhenOff": True},
-                                       "preserve_thinking": True},
+                "chatTemplateKwargs": template_kwargs.copy(),
             },
             "models": [{"id": model, "contextWindow": window, "maxTokens": output,
-                        "reasoningEfforts": EFFORTS, "input": ["text"]}],
+                        "reasoningEfforts": options.get("reasoning-efforts", EFFORTS), "input": ["text"]}],
         }
     entries["agent-default-model"]["config"] = {"provider": main, "model": model}
     entries["dsh-tui"]["config"] = {"provider": main, "model": model, "effort": "off", "preset": preset}
@@ -168,9 +177,11 @@ def render_connection(options, runtime, model, url, context, server_output, key_
 def render_remote_connection(cfg, runtime, url, executable, *, profile="dsh-tui", server_output=None):
     dsh, engine = cfg["dsh"], cfg["engine"]
     options = dsh | {
-        "executable": executable, "profile": profile, "provider": "qwen-remote",
-        "display-name": "Qwen 远程 256K", "long-display-name": "Qwen 远程长输出",
-        "max-active-subagents": dsh["remote-max-active-subagents"],
+        "executable": executable, "profile": profile,
+        "provider": dsh.get("remote-provider", "qwen-remote"),
+        "display-name": dsh.get("remote-display-name", "Qwen 远程 256K"),
+        "long-display-name": dsh.get("remote-long-display-name", "Qwen 远程长输出"),
+        "max-active-subagents": dsh.get("remote-max-active-subagents", dsh["max-active-subagents"]),
     }
     cap = engine["override-generation-config"]["max_new_tokens"]
     if server_output is not None:

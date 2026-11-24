@@ -43,7 +43,7 @@ def fixture(workspace: Path, user: int):
     )
 
 
-def configure_dsh(run: Path, executable: str, url: str, spec, engine, direct):
+def configure_dsh(run: Path, executable: str, url: str, spec, cfg: dict, direct: bool):
     # DSH 会更新 profile 的入口文件。只读复用已安装依赖，其他状态放在临时目录。
     source = Path(os.getenv("DSH_HOME") or Path.home() / ".dsh") / "profiles" / "dsh-tui"
     target = run / "home/profiles/dsh-tui"
@@ -54,13 +54,13 @@ def configure_dsh(run: Path, executable: str, url: str, spec, engine, direct):
     if (source.parent / "node_modules").is_dir():
         (target.parent / "node_modules").symlink_to((source.parent / "node_modules").resolve(), target_is_directory=True)
 
-    children = spec.get("children", 2)
-    dsh = (direct or load_config())["dsh"]
+    dsh, engine = cfg["dsh"], cfg["engine"]
+    default_children = dsh["max-active-subagents"] if direct else dsh.get("remote-max-active-subagents", 2)
+    children = spec.get("children", min(2, default_children))
     if not 1 <= children <= dsh["max-active-subagents"]:
         raise ValueError("基准子 Agent 数须在本地工作配置的上限以内")
     if direct:
-        cfg = direct | {"dsh": dsh | {"max-active-subagents": children}}
-        patch = yaml.safe_load(render_patch(cfg, run))
+        patch = yaml.safe_load(render_patch(cfg | {"dsh": dsh | {"max-active-subagents": children}}, run))
     else:
         if "children" in spec:
             dsh = dsh | {"remote-max-active-subagents": children}
@@ -73,6 +73,9 @@ def configure_dsh(run: Path, executable: str, url: str, spec, engine, direct):
             {"id": "qwen-dsh-workload", "name": (ROOT / "tests/fixtures/dsh_workload.mjs").as_uri(),
              "config": {"compact": spec.get("compact", False), "children": children,
                         "forkHistory": spec.get("fork_history", 0), "route": route,
+                        "contextWindow": engine["max-model-len"],
+                        "compactionRatio": dsh["compaction"],
+                        "forkTimeoutMs": 1000 * dsh.get("stream-idle-timeout-s", 180),
                         "preset": PRESET if direct else REMOTE_PRESET}},
         ]},
     ])
@@ -81,8 +84,8 @@ def configure_dsh(run: Path, executable: str, url: str, spec, engine, direct):
     return path
 
 
-async def dsh_work(url, key, user, spec, rows, workflows, *, engine, direct=None):
-    executable = shutil.which(str(Path(direct["dsh"]["executable"]).expanduser()) if direct else "dsh")
+async def dsh_work(url, key, user, spec, rows, workflows, *, cfg: dict, direct: bool = False):
+    executable = shutil.which(str(Path(cfg["dsh"]["executable"]).expanduser()) if direct else "dsh")
     if not executable:
         workflows.append({"user": user, "source": "dsh-sdk", "complete": False, "error": "dsh_not_installed",
                           "elapsed_s": 0})
@@ -92,7 +95,7 @@ async def dsh_work(url, key, user, spec, rows, workflows, *, engine, direct=None
         workspace = run / "workspace"
         workspace.mkdir()
         fixture(workspace, user)
-        patch = configure_dsh(run, executable, url, spec, engine, direct)
+        patch = configure_dsh(run, executable, url, spec, cfg, direct)
         result_path = run / "result.jsonl"
         env = os.environ | {
             "DSH_HOME": str(run / "home"), "DSH_TUI_SESSION_ROOT": str(run / "sessions"),
@@ -145,6 +148,8 @@ async def run_direct(args):
 
     cfg = Service(load_config(args.config, args.overlay)).active_config()
     check_api(cfg)
+    if not 0 <= args.fork_history < cfg["engine"]["max-model-len"] * cfg["dsh"]["compaction"] - 8192:
+        raise ValueError("Fork 合成历史须给工具、对话和输出保留空间，并低于压缩阈值")
     spec = {"children": args.children, "fork_history": args.fork_history, "compact": args.compact}
     rows, workflows = [], []
     started = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -153,7 +158,7 @@ async def run_direct(args):
         try:
             await asyncio.wait_for(
                 dsh_work(base_url(cfg) + "/v1", api_key(cfg), 0, spec, rows, workflows,
-                         engine=cfg["engine"], direct=cfg),
+                         cfg=cfg, direct=True),
                 timeout=args.timeout,
             )
         except TimeoutError:
@@ -180,7 +185,7 @@ def main():
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--overlay", type=Path)
     parser.add_argument("--children", type=int, choices=(1, 2, 3), default=3)
-    parser.add_argument("--fork-history", type=int, choices=(0, 32768, 131072), default=0,
+    parser.add_argument("--fork-history", type=int, default=0,
                         help="Fork 前添加的合成历史大小，实际输入以服务端为准")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--timeout", type=float, default=360)

@@ -15,12 +15,10 @@ from time import perf_counter
 
 import httpx
 import yaml
-from transformers import AutoTokenizer
-
-from bench_qwen_api import make_case, quantile, summarize_engine, token_length
-from bench_qwen_multi import Job, MODEL, collect_metrics, generate, sample
+from bench_qwen_api import load_tokenizer, make_case, quantile, summarize_engine, token_length
+from bench_qwen_multi import Job, collect_metrics, generate, sample
 from qwen_cluster import Cluster
-from qwen_service import ROOT
+from qwen_service import model_name
 from smoke_qwen_api import TOOL
 
 
@@ -221,11 +219,13 @@ async def measure(cluster, manifest, metrics, action, deadline, check, rows):
     return elapsed, error, observed, engines
 
 
-async def api_work(client, keys, job, salt, expected_decisions, task, spec, tokenizer, limits, rows, results):
+async def api_work(client, keys, job, salt, expected_decisions, task, spec, tokenizer, limits, rows, results,
+                   *, model: str):
     is_workflow = spec.get("tool_round", False)
     effort = spec.get("effort")
     begin = perf_counter()
-    options = {"cache_salt": salt, "min_tokens": 0, "chat_template_kwargs": {"enable_thinking": bool(effort)}}
+    options = {"model": model, "cache_salt": salt, "min_tokens": 0,
+               "chat_template_kwargs": {"enable_thinking": bool(effort)}}
     if effort:
         options["chat_template_kwargs"]["reasoning_effort"] = effort
     if spec.get("force_output"):
@@ -344,8 +344,10 @@ async def run_workload(args):
     if not manifest:
         raise ValueError("先启动目标共享服务")
     gateway = manifest["gateway"]
-    window = manifest["models"][MODEL]
-    engine = manifest["nodes"][0]["engine"]
+    worker = manifest["nodes"][0]
+    model = model_name(worker)
+    window = manifest["models"][model]
+    engine = worker["engine"]
     cap = engine["override-generation-config"]["max_new_tokens"]
     for name in names:
         scenario = scenarios[name]
@@ -363,7 +365,7 @@ async def run_workload(args):
     check(cluster.overview(), idle=True)
 
     url = f"http://{gateway['host']}:{gateway['port']}/v1"
-    tokenizer = AutoTokenizer.from_pretrained(ROOT / manifest["nodes"][0]["service"]["model"], local_files_only=True)
+    tokenizer = load_tokenizer(worker)
     largest = max((cases[key]["input"] for name in names for key in scenarios[name].get("jobs", [])), default=8192)
     corpus = archive(tokenizer, largest)
     upstream_key = Path(manifest["upstream_key"]).read_text().strip()
@@ -387,12 +389,12 @@ async def run_workload(args):
                 async with asyncio.TaskGroup() as group:
                     for (job, salt, ledger), key in zip(jobs, normal):
                         group.create_task(api_work(client, scenario_keys, job, salt, ledger, cases[key], spec,
-                                                   tokenizer, (window, cap), rows, flows))
+                                                   tokenizer, (window, cap), rows, flows, model=model))
                     if native:
                         from bench_qwen_dsh import dsh_work
 
                         for user in range(len(jobs), len(jobs) + native):
-                            group.create_task(dsh_work(url, scenario_keys[user], user, spec, rows, flows, engine=engine))
+                            group.create_task(dsh_work(url, scenario_keys[user], user, spec, rows, flows, cfg=worker))
 
             elapsed, error, stats, engine_stats = await measure(
                 cluster, manifest, metrics, action, spec["deadline"], check, rows,
@@ -407,7 +409,7 @@ async def run_workload(args):
                 row.pop("_gaps", None)
             data = {
                 "scenario": name, "kind": "capacity" if spec.get("force_output") else "workload",
-                "profile": manifest["profile"], "started_on": started_at,
+                "profile": manifest["profile"], "started_on": started_at, "model": model,
                 "accounts": account_count,
                 "worker_output_cap": cap, "gpus": [n["service"]["gpus"] for n in manifest["nodes"]],
                 "summary": summary, "engine": engine_stats, "stats": stats,

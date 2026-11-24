@@ -12,7 +12,7 @@ import httpx
 import yaml
 
 from dsh_qwen_config import PRESET, publish, render_connection
-from qwen_service import CONFIG, ROOT, Service, api_key, base_url, check_api, load_config, model_name
+from qwen_service import ROOT, Service, add_service_config_arguments, api_key, base_url, check_api, load_config, model_name
 
 
 def render_patch(cfg, runtime):
@@ -28,8 +28,7 @@ def render_patch(cfg, runtime):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default=CONFIG, type=Path)
-    parser.add_argument("--overlay", type=Path)
+    add_service_config_arguments(parser)
     parser.add_argument("--patch", type=Path, action="append", default=[], help="额外的 DSH 验收补丁")
     parser.add_argument("--dump-config", action="store_true")
     parser.add_argument("tui_args", nargs=argparse.REMAINDER)
@@ -63,4 +62,4 @@ if __name__ == "__main__":
     try:
         main()
     except (ValueError, KeyError, OSError, httpx.HTTPError, subprocess.CalledProcessError) as error:
-        sys.exit(f"DSH 本地 Qwen · {error}")
+        sys.exit(f"DSH 本地模型 · {error}")

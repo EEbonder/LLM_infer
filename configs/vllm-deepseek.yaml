@@ -1,0 +1,74 @@
+# DeepSeek V4.1 Flash 1017 的八卡单用户服务。
+service:
+  name: deepseek-v41-flash
+  profile: DeepSeek V4.1 Flash
+  model: models/DeepSeek-V4.1-Flash-1017
+  engine-executable: /mnt/data2/yxj/.local/share/llm-infer/venvs/deepseek-v41-sm80/bin/vllm
+  gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+  min-available-ram-gib: 320
+  state-dir: ~/.local/state/llm-infer
+  key-file: ~/.config/llm-infer/deepseek-v41-api.key
+engine:
+  host: 127.0.0.1
+  port: 18042
+  served-model-name: [deepseek-v4.1-flash-1017]
+  tensor-parallel-size: 8
+  max-model-len: 1048576
+  max-num-seqs: 1
+  max-num-queued-reqs: 4
+  max-num-batched-tokens: 4096
+  gpu-memory-utilization: 0.82
+  dtype: bfloat16
+  tokenizer-mode: deepseek_v41
+  kv-cache-dtype: fp8
+  engram-config: {cpu_offload: true, use_thp: false}
+  swa-bounded-replay: true
+  language-model-only: true
+  compilation-config:
+    mode: 0
+    cudagraph_mode: FULL_DECODE_ONLY
+    cudagraph_capture_sizes: [1]
+    cudagraph_num_of_warmups: 1
+  enable-chunked-prefill: true
+  enable-prefix-caching: true
+  enable-auto-tool-choice: true
+  tool-call-parser: deepseek_v41
+  reasoning-parser: deepseek_v41
+  default-chat-template-kwargs: {enable_thinking: false}
+  override-generation-config: {max_new_tokens: 16384}
+  middleware: [qwen_sse.keepalive]
+  enable-prompt-tokens-details: true
+  disable-uvicorn-access-log: true
+engine-env:
+  CC: /mnt/data2/yxj/.local/share/llm-infer/venvs/deepseek-v41-sm80/host-toolchain/bin/x86_64-conda-linux-gnu-gcc
+  CXX: /mnt/data2/yxj/.local/share/llm-infer/venvs/deepseek-v41-sm80/host-toolchain/bin/x86_64-conda-linux-gnu-g++
+  CUDA_HOME: /usr/local/cuda
+  XDG_CACHE_HOME: /mnt/data2/yxj/.local/share/llm-infer/venvs/deepseek-v41-sm80/cache
+  OMP_NUM_THREADS: "1"
+  VLLM_ENGINE_READY_TIMEOUT_S: "1200"
+  VLLM_USE_RUST_FRONTEND: "0"
+  PYTHONNOUSERSITE: "1"
+dsh:
+  executable: ~/.local/bin/dsh
+  profile: dsh-tui
+  provider: deepseek-v41-local
+  remote-provider: deepseek-v41-remote
+  display-name: DeepSeek V4.1 Flash 本地
+  worker-display-name: DeepSeek V4.1 Flash 子任务
+  long-display-name: DeepSeek V4.1 Flash 长输出
+  remote-display-name: DeepSeek V4.1 Flash 远程
+  remote-long-display-name: DeepSeek V4.1 Flash 远程长输出
+  preset-title: DeepSeek V4.1 Flash 工作
+  max-active-subagents: 2
+  remote-max-active-subagents: 1
+  max-depth: 1
+  main-output: 8192
+  worker-context: 65536
+  worker-output: 4096
+  large-output: 16384
+  compaction: 0.90
+  worker-compaction: 0.85
+  stream-idle-timeout-s: 720
+  request-timeout-s: 1500
+  chat-template-kwargs: {drop_thinking: true}
+  reasoning-efforts: {"off": null, low: low, medium: high, high: xhigh, max: max}

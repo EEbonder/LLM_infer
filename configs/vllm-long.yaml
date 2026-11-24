@@ -1,14 +1,17 @@
-# 调研配置。需要单独验证容量、精度和延迟。
+# 独立 TP4 YaRN 服务。256K 日常模式继续使用原生位置配置。
 service:
   name: qwen38-1m
   gpus: [0, 1, 2, 3]
+  profile: 1M
 engine:
   port: 18039
   served-model-name: [qwen3.8-27b-fp8-1m]
   tensor-parallel-size: 4
   max-model-len: 1000000
   max-num-seqs: 1
-  max-num-queued-reqs: 2
+  # 1 条执行，最多 3 条等待，给父 Agent 和两个普通子 Agent 留席位。
+  max-num-queued-reqs: 4
+  middleware: [qwen_sse.keepalive]
   hf-overrides:
     text_config:
       rope_parameters:
@@ -21,6 +24,11 @@ engine:
         mrope_section: [11, 11, 10]
 engine-env:
   VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+  VLLM_USE_RUST_FRONTEND: "0"
 dsh:
   provider: qwen-local-1m
-  display-name: Qwen 本地 1M 实验
+  display-name: Qwen 本地 1M
+  long-display-name: Qwen 本地 1M 长输出
+  max-active-subagents: 2
+  stream-idle-timeout-s: 720
+  request-timeout-s: 1500

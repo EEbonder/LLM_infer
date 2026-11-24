@@ -1,6 +1,6 @@
-# Qwen3.8-27B-FP8 实验总览
+# LLM_infer 实验总览
 
-日常启停和接入见[根 README](../README.md)。测试复用本地 FP8 权重、Conda `infer` 和
+日常启停和接入见[根 README](../README.md)。Qwen 测试复用本地 FP8 权重、Conda `infer` 和
 vLLM 0.34.0。服务器有 8 张 A100-SXM4 80 GB，卡间 NVLink。A100 使用 Marlin 权重量化、
 BF16 全注意力 KV、FP32 Gated DeltaNet 状态和 `FULL_DECODE_ONLY`。
 K 按 1024 计，延迟口径、工具验证和各批环境见[测量口径](experiments/inference-optimization.md#环境与测量口径)。
@@ -32,6 +32,36 @@ TP4 Graph 将满窗口冷 TTFT 降至 48.03 秒，需四张卡。日常保留 TP
 相同的 192K 自然审计用例中，TP4 两次均为 223/224，两卡对照为 224/224。
 [单用户完整对照](experiments/inference-optimization.md#单用户-turbo-性能上限) ·
 [本轮 JSONL](experiments/single-user-turbo-20261123.jsonl)
+
+## Qwen 百万上下文
+
+独立 TP4 YaRN 实例覆盖 256K、512K、768K、900K 和满窗口。满窗口实测为 999,744 输入和 256
+输出，前中尾取证通过。冷、热首字分别为 434.60 和 3.08 秒，冷 TPOT 约 20.21 ms。
+TP8 把同一冷首字降至 240.63 秒。独立日常入口采用 TP4。983,616 输入的关联台账自然输出
+4415 tokens，准确核算了余额。服务器 DSH 的真实工具、两个子 Agent、Fork 和 928,748-token
+会话的自动压缩续接均已通过。
+[资源、实测与限制](experiments/inference-optimization.md#qwen-百万上下文) ·
+[JSONL](experiments/qwen-million-20261123.jsonl)
+
+## DeepSeek V4.1 Flash
+
+候选权重固定为官方 1017，模型原生窗口 1,048,576。独立 vLLM nightly 已通过本机 SM80 稀疏注意力、
+索引、Marlin、双卡 NCCL、24 GiB pinned UVA 和 tokenizer/parser 检查。TP8 假权重预检
+已启动 API 并分配约 188.8 GiB pinned Engram。48 片真实权重及 7 个配套文件已通过 SHA-256。
+真实权重 TP8 Eager 实测每卡 71,850 MiB、进程组 PSS 283.34 GiB，基础 API、工具、思考及
+请求取消已通过。原生满窗口 1,048,320 输入和 256 输出已通过冷、热前中尾取证，冷 TTFT
+58.52 秒、热 TTFT 3.06 秒，冷 TPOT 106.42 毫秒。512K 阶段单卡最高 80,530 MiB。
+1,032,192 输入的跨位置核算通过，冷测实际输出 5,300 tokens，其中 3,991 是思考内容，
+总耗时 627.12 秒。服务器 DSH 代码工作流通过，含两子 Agent、836,336-token Fork、修复后单测
+及约 5K 输出的交接报告，全流程 1,306.94 秒。长会话在 973,301 输入后自动压缩并正确续接。
+纯 Decode CUDA Graph 在同样的满窗冷请求达到 7.78 ms/token、128.54 tokens/s，TTFT 59.40 秒。
+8K 输入、2K 实际输出达到 143.82 tokens/s，DSpark 提升至 425.08 tokens/s，草稿接受率 62.16%。
+原生满窗 DSpark 冷测为 146.62 tokens/s，观察到接近 1 秒的 SSE 停顿。同一 DSH 任务在 Turbo
+完成长历史 Fork、单测及 4,775-token 报告，耗时 96.10 秒。独立实验输出上限设为 32K 时实际
+生成 32,768 tokens。共享两序列支持四人短任务、满窗加三短请求和 DSH 混合工作，建议先以两位
+持续用户为主。四序列通过短批，四人组为 4.13 秒，两序列为 6.19 秒。
+[真实权重 JSONL](experiments/deepseek-v41-20261124.jsonl)
+[版本、内核与验收状态](experiments/deepseek-v41-flash.md)
 
 ## 共享拓扑与短输出
 
@@ -75,13 +105,15 @@ TP4×2 将带 192K 台账的四人长任务从 429.75 缩到 287.25 秒，适合
 ## 网络与客户端验收
 
 服务器回环下的共享 Chat Completions、Responses、DSH 和 Codex 工具调用已验。
-Windows 上跨机器调用仍需用实际 iNode VPN 和 SSH 隧道验收，校园私网 HTTPS 待获批入口。
+用户已在 Windows 实机通过 iNode VPN 和 SSH 隧道调用远程 Qwen。此次 DeepSeek 的 API 和 Agent
+通过服务器回环验收，Windows 桌面版实操仍待复验。校园私网 HTTPS 仍待获批入口。
+双模型改动后的 Qwen 隔离网关通过 Chat Completions 与 Responses 回归，TP2 原生满窗冷 TTFT 87.80 秒。
 [网络验收记录](experiments/gpu-topology.md#网络与客户端验收) · [Windows 操作](../README.md#windows-接入)
 
 ## 尚待验证
 
 - 4～6 人同时持续生成 16K 的尾延迟和超时率。现有多用户数据来自更短的实际输出。
-- Windows 实机、FP8 KV 与独立 1M 配置的容量和精度。现有 1M 配置只做过静态检查。
+- Windows 桌面版在新模型上的远程 Agent 工作流，以及 SM80 上的 FP8 KV 对照。
 
 ## 复现与原始数据
 

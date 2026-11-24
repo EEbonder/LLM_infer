@@ -10,7 +10,7 @@ TP2 和 256K 上下文。它包含当时的模型、服务、调度和 DSH 参�
 
 ## 实验配置
 
-`experiments/` 下的文件只覆盖相关参数，用 `--overlay` 加到主配置上。
+`experiments/` 下注明为主配置的文件用 `--config` 加载。覆盖文件用 `--overlay` 加到主配置上。
 
 | 文件 | 用途与验证范围 |
 | --- | --- |
@@ -19,7 +19,7 @@ TP2 和 256K 上下文。它包含当时的模型、服务、调度和 DSH 参�
 | [vllm-graph-piecewise.yaml](experiments/vllm-graph-piecewise.yaml) | 启用 `FULL_AND_PIECEWISE`，对照纯解码 Graph 的支持范围、速度和显存用量。已做 API 基准。 |
 | [vllm-graph-prefill832.yaml](experiments/vllm-graph-prefill832.yaml) | 把混跑中的长预填充分块缩为 832 tokens，实测单次输出停顿更短，整组完成时间更长。 |
 | [vllm-single.yaml](experiments/vllm-single.yaml) | 只允许一条推理序列，总在途上限为 2，用于近 256K 的单请求验收。 |
-| [vllm-1m.experimental.yaml](experiments/vllm-1m.experimental.yaml) | TP4 + YaRN，使用独立服务名、端口 18039 和 DSH 路由。已有静态检查，实际百万上下文的容量、准确性和延迟待验。 |
+| [vllm-deepseek-eager.yaml](experiments/vllm-deepseek-eager.yaml) | 加到 DeepSeek 主配置，复现八卡 Eager、0.87 显存预算和原生 1M 验收。日常 Graph、Turbo 和共享入口见 [项目 README](../../README.md#deepseek-v41-flash)。 |
 
 ## 如何复现
 
@@ -39,12 +39,8 @@ cd /mnt/data2/yxj/LLM_infer
   --overlay configs/archive/experiments/vllm-mtp3.yaml start
 ```
 
-复现原单请求验收和 1M 实验也以原 Eager 基线为主配置，分别叠加对应文件。1M 使用独立服务名，
-查看状态、停服和打开 DSH 时都带上同一份 1M 覆盖配置。
-
-1M 扩窗后可按 256K、512K、768K、接近 1M 的顺序测缓存容量、长距离取证和长短请求混跑。
-TP4 与 TP8 的 1M 全注意力 BF16 KV 理论占用均约 15.26 GiB/卡，另计权重、状态、分页和激活。
-TP8 复制部分 KV 头，额外卡的收益要测预填充和跨卡通信。
+复现原单请求验收以原 Eager 基线为主配置。已经验收的 TP4 YaRN 配置迁至
+[vllm-long.yaml](../vllm-long.yaml)，启停方式见[根 README](../../README.md#百万上下文)。
 
 API 和性能回归用现有脚本，从项目根目录运行。
 

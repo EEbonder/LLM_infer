@@ -23,6 +23,7 @@ from qwen_service import ROOT, TMUX, Service, api_key, base_url, check_api, comp
 
 
 CONFIG = ROOT / "configs/cluster.yaml"
+DEEPSEEK_CLUSTER = ROOT / "configs/cluster-deepseek.yaml"
 
 
 def running(name):
@@ -79,11 +80,13 @@ class Cluster:
         backends = []
         upstream_key = str(self.runtime / "upstream.key")
         selections = self.cfg["profiles"][profile]
+        overlays = self.cfg.get("model-overlays", {})
         first_port = self.cfg["backend-port-start"]
         for model, groups in selections.items():
+            overlay = ROOT / overlays[model] if model in overlays else None
             for gpus in groups:
                 n = len(nodes)
-                worker = load_config(ROOT / self.cfg["models"][model])
+                worker = load_config(ROOT / self.cfg["models"][model], overlay)
                 worker["service"].update({
                     "name": f"{self.name}-node-{n}", "gpus": gpus,
                     "state-dir": str(self.root), "key-file": upstream_key,
@@ -302,7 +305,10 @@ def main():
         run_gateway(sys.argv[2])
         return
     parser = argparse.ArgumentParser(prog="serve_cluster.sh", description=__doc__)
-    parser.add_argument("--config", type=Path, default=CONFIG)
+    configs = parser.add_mutually_exclusive_group()
+    configs.add_argument("--config", type=Path, default=CONFIG)
+    configs.add_argument("--deepseek", action="store_const", const=DEEPSEEK_CLUSTER, dest="config",
+                         help="选择独立的 DeepSeek 共享网关")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("start", help="启动共享服务").add_argument("profile", nargs="?")
     sub.add_parser("status", help="查看网关及实例状态").add_argument("--json", action="store_true")

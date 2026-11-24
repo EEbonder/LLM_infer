@@ -1,4 +1,4 @@
-"""在客户端工作目录打开 DSH，连接共享 Qwen API。"""
+"""在客户端工作目录打开 DSH，连接获授权的远程模型。"""
 
 import argparse
 from getpass import getpass
@@ -49,7 +49,7 @@ def main():
                         help="HTTPS 入口，或 SSH 转发后的回环地址，以 /v1 结尾")
     parser.add_argument("--dsh", default=shutil.which("dsh"), help="本机 dsh 入口")
     parser.add_argument("--profile", default="dsh-tui")
-    parser.add_argument("--config", type=Path, help="vllm.yaml 配置文件")
+    parser.add_argument("--config", type=Path, help="目标模型的服务配置文件")
     parser.add_argument("--patch", type=Path, action="append", default=[], help="追加本机 DSH 补丁")
     parser.add_argument("--dump-config", action="store_true")
     parser.add_argument("tui_args", nargs=argparse.REMAINDER)
@@ -73,7 +73,7 @@ def main():
     env = os.environ.copy()
     server_output = None
     if not args.dump_config:
-        key = env.get(REMOTE_KEY_ENV) or getpass("个人 Qwen API Key：").strip()
+        key = env.get(REMOTE_KEY_ENV) or getpass("个人 API Key：").strip()
         server_output = check_gateway(url, key, engine["served-model-name"][0], engine["max-model-len"])
         if server_output is None:
             # 旧网关未发布输出上限，维持兼容的日常预算。
@@ -100,6 +100,6 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.exit(130)
     except HTTPError as exc:
-        sys.exit(f"远程 Qwen · HTTP {exc.code}，请检查个人密钥和网络入口")
+        sys.exit(f"远程模型 · HTTP {exc.code}，请检查个人密钥和网络入口")
     except (ValueError, KeyError, URLError, OSError, subprocess.SubprocessError) as exc:
-        sys.exit(f"远程 Qwen · {exc}")
+        sys.exit(f"远程模型 · {exc}")
