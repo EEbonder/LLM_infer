@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
@@ -28,6 +28,7 @@ async function ask(agent, message) {
   await agent.whenIdle();
   const events = agent.session.snapshotEvents().filter(event => event.seq > boundary);
   const last = events.findLast(event => event.type === 'assistant/message');
+  const firstTool = events.find(event => event.type === 'tool/call');
   return {
     text: textOf(last?.data.message?.content),
     output: last?.data.usage?.outputTokens ?? null,
@@ -35,6 +36,7 @@ async function ask(agent, message) {
     calls: events.filter(e => e.type === 'tool/call').map(e => e.data.name),
     results: events.filter(e => e.type === 'tool/result').map(e => textOf(e.data.message.content)),
     compaction: events.filter(e => e.type.startsWith('compaction/')).map(e => e.type),
+    compactedBeforeTools: events.some(e => e.type === 'compaction/end' && e.seq < firstTool?.seq),
     stop: events.findLast(e => e.type === 'turn/end')?.data.reason?.kind,
   };
 }
@@ -135,11 +137,88 @@ async function compaction(parent, { contextWindow, compactionRatio }) {
     turns_s: [first.elapsed_s, next.elapsed_s, threshold.elapsed_s, resume.elapsed_s] };
 }
 
+async function longSession(parent, sampled, { children, contextWindow, compactionRatio }) {
+  const memo = 'RELEASE_' + randomUUID().slice(0, 8);
+  const protectedFiles = ['test_billing.py', 'acceptance.py'];
+  const originals = [readFileSync('test_billing.py', 'utf8'), readFileSync('../acceptance.py', 'utf8')];
+  const sections = ['Design', 'Calculation', 'Test Evidence', 'Release Plan', 'Rollback'];
+  const turns = [
+    ['investigate', 0.03, `Record the release identifier ${memo} for the final handover.
+Read the Python files and run python -B -m unittest -v to reproduce both existing failures.
+Call the subagent tool ${children} times with separate read-only tasks to inspect the calculation and tests.
+Explain the failure causes and wait for the next task. The release policy is integer cents with the discount
+rounded down on each line separately. All changes must preserve the public charge function.`],
+    ['fix-subtotal', 0.12, `Fix only the discounted subtotal in billing.py. Run python -B -m unittest -v.
+The three-units test should pass and the range test should still fail for now.`],
+    ['extend-invoice', 0.32, `Validate discount percent in billing.py from 0 through 100 inclusive and raise
+ValueError outside that range. In project.py add charge_invoice(lines), taking an iterable of
+(quantity, unit_cents, discount_percent) tuples and summing each existing charge result. Empty invoices return zero.
+Keep the earlier rounding rule and run python -B -m unittest -v.`],
+    ['add-regressions', 0.61, `Create test_invoice.py with regression tests named test_invoice_rounding,
+test_empty_invoice and test_invoice_propagates_error. Run python -B -m unittest -v.
+Leave test_billing.py intact.`],
+    ['reach-compaction', compactionRatio + 0.02, `Acknowledge this last slice of synthetic release history with
+ARCHIVE_ACK. Keep the original release identifier and financial policy for the upcoming release handover.`],
+    ['resume-and-ship', null, `Continue the release work from earlier turns. Modify billing.py to reject negative
+quantities with ValueError. Zero remains valid, and keep the existing function signature and financial rules.
+Run python -B -m unittest -v test_billing test_invoice acceptance. Then write a detailed handover of about
+1,200–1,800 words with the exact Markdown headings ${sections.join(', ')}. Include the original release identifier,
+the fixes, the actual test outcomes and a rollout and rollback checklist. End with HANDOVER_DONE.`],
+  ];
+  let added = 0;
+  let priorBilling;
+  const results = [];
+  for (const [phase, fraction, request] of turns) {
+    sampled.turn = results.length + 1;
+    if (phase === 'resume-and-ship') {
+      priorBilling = readFileSync('billing.py', 'utf8');
+      writeFileSync('acceptance.py', originals[1]);
+    }
+    const target = fraction === null ? added : Math.floor(contextWindow * fraction);
+    const padding = target - added;
+    added = target;
+    const message = `${request}\nWork only in this temporary project. Use local tools and keep the protected tests intact.`;
+    // 四字符的合成填料使 SDK 的预算估计和本地 tokenizer 接近。
+    const slice = padding ? `\nSynthetic archive padding for this turn, ignore its repeated labels:\n${' lot'.repeat(padding)}\nEnd of archive. Follow the current task above.` : '';
+    const turn = await ask(parent, message + slice);
+    results.push(turn);
+    record('turn', {
+      turn: sampled.turn, phase, archive_padding_units: padding, elapsed_s: turn.elapsed_s,
+      final_output_tokens: turn.output, parent_tool_calls: turn.calls.length,
+      test_state: testState(turn), compaction: turn.compaction, stop: turn.stop ?? null,
+    });
+  }
+  const [investigation, subtotal, invoice, regressions, archived, final] = results;
+  const initial = testState(investigation);
+  const repaired = testState(subtotal);
+  const invoiceTests = testState(invoice);
+  const regressionTests = ['test_invoice_rounding', 'test_empty_invoice', 'test_invoice_propagates_error'];
+  const passed = (turn, names) => names.every(name => new RegExp(`${name}[^\\n]*\\.\\.\\. ok`, 'i').test(turn.results.join('\n')));
+  const checks = {
+    initial_failures: initial.subtotal_failed && initial.range_failed,
+    partial_fix: repaired.subtotal_passed && repaired.range_failed,
+    invoice_fix: invoiceTests.subtotal_passed && invoiceTests.range_passed,
+    regression_tests: passed(regressions, regressionTests),
+    subagent_tools: investigation.calls.filter(tool => tool === 'subagent').length >= children && sampled.peakChildren > 0,
+    compacted_before_final_tools: archived.compaction.includes('compaction/end') || final.compactedBeforeTools,
+    resumed_edit: priorBilling !== readFileSync('billing.py', 'utf8'),
+    final_tests: passed(final, [
+      'test_three_units', 'test_reject_over_100', ...regressionTests,
+      'test_keeps_per_line_rounding', 'test_zero_quantity', 'test_rejects_negative_quantity',
+    ]) && /(?:^|\n)OK\s*(?:\n|$)/m.test(final.results.join('\n')),
+    protected_tests: protectedFiles.every((file, i) => originals[i] === readFileSync(file, 'utf8')),
+    retained_release: final.text.includes(memo),
+    report_complete: sections.every(heading => final.text.includes(heading)) && final.text.includes('HANDOVER_DONE'),
+  };
+  return { complete: Object.values(checks).every(Boolean), checks, report_output: final.output };
+}
+
 export function apply(ctx, config) {
   const epoch = performance.now();
   const sampled = { active: 0, activeChildren: 0, peak: 0, peakChildren: 0, forkInput: 0, forkCached: 0 };
   ctx.on('llm/stream', (options, next) => {
     const child = ctx.agents.currentInitiator()?.session.header.origin === 'subagent';
+    const turn = sampled.turn;
     return (async function* () {
       const begin = performance.now();
       const gaps = [];
@@ -169,6 +248,7 @@ export function apply(ctx, config) {
           sampled.forkCached = cached;
         }
         record('request', {
+          ...(turn === undefined ? {} : { turn }),
           provider: options.provider, child: Boolean(child), input, output, cached, reasoning_tokens: null,
           usage_reported: Boolean(usage), done: finish !== undefined,
           finish_reason: finish ?? null, error: finish === 'error' ? 'dsh_stream_error' : null,
@@ -192,9 +272,11 @@ export function apply(ctx, config) {
         sessionId: randomUUID(), meta: { cwd: process.cwd(), agentPreset: config.preset },
         agentOptions: route, setup: async child => { await ctx.agentPresets.mount(child, config.preset); },
       });
-      result = config.compact
-        ? await compaction(handle.agent, config)
-        : await coding(ctx, handle.agent, route, sampled, config);
+      if (config.longSession) {
+        result = await longSession(handle.agent, sampled, config);
+      } else {
+        result = config.compact ? await compaction(handle.agent, config) : await coding(ctx, handle.agent, route, sampled, config);
+      }
     } catch (error) {
       result = { complete: false, error: error.name, error_code: error.code ?? null };
     } finally {

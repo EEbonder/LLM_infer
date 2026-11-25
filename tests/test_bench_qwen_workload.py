@@ -3,10 +3,14 @@ from pathlib import Path
 import sys
 import unittest
 from time import perf_counter
+from unittest.mock import patch
+
+import httpx
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from bench_qwen_api import ChatStream
+from bench_qwen_api import ChatStream, request
+from bench_qwen_dsh import summarize_turns
 from bench_qwen_workload import decision_ledger, samples, validate_budget, validate_delivery
 
 
@@ -41,8 +45,40 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(call["function"]["name"], "fixture_check")
         self.assertEqual(json.loads(call["function"]["arguments"]), {"file": "test.py"})
 
+    def test_natural_delivery_records_checks_without_serializing_text(self):
+        answer = '{"route":"123"}\n## Design\nDELIVERY_COMPLETE'
+        sse = "\n\n".join([
+            event(choices=[{"delta": {"content": answer}, "finish_reason": "stop"}]),
+            event(usage={"prompt_tokens": 1000, "completion_tokens": 12}),
+            "data: [DONE]",
+        ])
+        client = httpx.Client(
+            base_url="http://127.0.0.1", transport=httpx.MockTransport(lambda _: httpx.Response(200, text=sse)),
+        )
+        with patch("bench_qwen_api.api_client", return_value=client):
+            row = request({"engine": {"served-model-name": ["test-model"]}}, ([], {"route": "wrong"}, "salt"),
+                          quality_check=lambda content, evidence: validate_delivery(content, {"sections": ["Design"]}, evidence))
+        self.assertFalse(row["quality"]["complete"])
+        self.assertEqual((row["output"], row["finish_reason"]), (12, "stop"))
+        self.assertNotIn("DELIVERY_COMPLETE", json.dumps(row))
+        self.assertNotIn("answer", row)
+
 
 class WorkloadTests(unittest.TestCase):
+    def test_turn_summary_counts_all_requests_and_reports_usage_coverage(self):
+        turns = [{"turn": 1, "final_output_tokens": 4}, {"turn": 2, "final_output_tokens": None}]
+        requests = [
+            {"turn": 1, "usage_reported": True, "input": 80, "output": 5, "cached": 10},
+            {"turn": 1, "usage_reported": True, "input": 100, "output": 4, "cached": 75},
+            {"turn": 1, "usage_reported": False, "input": None, "output": None, "cached": 0},
+        ]
+        first, second = summarize_turns(turns, requests)
+        self.assertEqual((first["model_requests"], first["usage_samples"], first["output_tokens"]), (3, 2, 9))
+        self.assertEqual((first["final_output_tokens"], first["peak_input_tokens"], first["cached_input_tokens"]),
+                         (4, 100, 85))
+        self.assertEqual(second["model_requests"], 0)
+        self.assertIsNone(second["output_tokens"])
+
     def test_full_window_and_separate_worker_cap(self):
         validate_budget(245760, 16384, 262144, 16384)
         validate_budget(8192, 32768, 262144, 32768)

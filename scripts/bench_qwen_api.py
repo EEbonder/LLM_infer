@@ -314,7 +314,7 @@ class ChatStream:
 
 
 def request(cfg, case, *, wait=None, fill_output=False, output_tokens=256, epoch=None,
-            first_token=None, wait_for=(), effort=None):
+            first_token=None, wait_for=(), effort=None, quality_check=None):
     messages, expected, salt = case
     if wait:
         wait.wait()
@@ -339,25 +339,26 @@ def request(cfg, case, *, wait=None, fill_output=False, output_tokens=256, epoch
             with client.stream("POST", "/v1/chat/completions", json=body) as stream:
                 status = stream.status_code
                 if status != 200:
-                    error = stream.read().decode(errors="replace")[:300]
+                    error = f"http_{status}"
                 else:
                     for line in stream.iter_lines():
                         flow.feed(line)
                         if first_token is not None and flow.first is not None:
                             first_token.set()
     except (httpx.HTTPError, ValueError) as exc:
-        error = str(exc)
-    answer = flow.answer
-    evidence = compare_evidence(answer, expected)
+        error = type(exc).__name__
+    evidence = compare_evidence(flow.answer, expected)
+    stats = flow.stats(start)
     return {
-        **flow.stats(start), "status": status,
+        **stats, "status": status,
         "start_offset_s": round(start - epoch, 4) if epoch is not None else None,
         "evidence": evidence, "error": error or flow.error,
-        **({"answer": answer[:300], "expected": expected} if not evidence and answer else {}),
+        **({"quality": quality_check(flow.answer, evidence)} if quality_check else {}),
     }
 
 
-def run_group(cfg, cases, fill_output=False, budgets=None, long_after_short=False, *, effort=None):
+def run_group(cfg, cases, fill_output=False, budgets=None, long_after_short=False, *, effort=None,
+              quality_check=None):
     done = Event()
     peak_memory = {}
     peak_metrics = {}
@@ -392,6 +393,7 @@ def run_group(cfg, cases, fill_output=False, budgets=None, long_after_short=Fals
                         request, cfg, case, wait=barrier, fill_output=fill_output,
                         output_tokens=budgets[i], epoch=start, first_token=ready[i],
                         wait_for=ready[1:] if long_after_short and i == 0 else (), effort=effort,
+                        quality_check=quality_check,
                     )
                     for i, case in enumerate(cases)
                 ]
@@ -426,8 +428,9 @@ def main():
     parser.add_argument("--seed", type=int, default=1947)
     parser.add_argument("--warm", action="store_true", help="追加一次相同前缀的请求")
     parser.add_argument("--full-output", action="store_true", help="生成满预留的输出 tokens")
-    parser.add_argument("--output-tokens", type=int, default=256,
+    parser.add_argument("--output-tokens", type=int,
                         help="输出上限。接近窗口上限时自动减至剩余预算，至少预留 256")
+    parser.add_argument("--task", help="自然交付任务，使用 configs/bench-long.yaml 中的任务名")
     parser.add_argument("--repeats", type=int, default=1, help="每组重复次数，每轮冷测使用独立前缀盐")
     parser.add_argument("--linked-ledger", action="store_true", help="检验跨前、中、尾记录的台账核算")
     parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh"),
@@ -439,9 +442,22 @@ def main():
     args = parser.parse_args()
     cfg = Service(load_config(args.config, args.overlay)).active_config()
     tokenizer = load_tokenizer(cfg)
-    groups = [list(map(int, group.split(","))) for group in
-              (args.group or ["32768", "65536", "131072", "196608", "245760", "261888"])]
-    if args.repeats < 1 or args.output_tokens < 256:
+    task = None
+    if args.task:
+        import yaml
+        from bench_qwen_workload import archive, prepare_delivery, validate_budget, validate_delivery
+
+        tasks = yaml.safe_load((ROOT / "configs/bench-long.yaml").read_text())["tasks"]
+        if args.task not in tasks:
+            parser.error(f"未知交付任务 {args.task}")
+        if args.full_output or args.linked_ledger or args.long_after_short:
+            parser.error("交付任务使用自然输出和单请求")
+        task = tasks[args.task]
+    default_groups = [str(task["input"])] if task else ["32768", "65536", "131072", "196608", "245760", "261888"]
+    groups = [list(map(int, group.split(","))) for group in args.group or default_groups]
+    default_output = task["budget"] if task else 256
+    output_tokens = args.output_tokens if args.output_tokens is not None else default_output
+    if args.repeats < 1 or output_tokens < 256:
         parser.error("重复次数须为正数，输出预算至少 256 tokens")
     max_len = cfg["engine"]["max-model-len"]
     for group in groups:
@@ -449,32 +465,57 @@ def main():
             parser.error("每条输入至少 1024 tokens，并须给输出留 256 tokens")
         if args.long_after_short and (len(group) < 2 or group[0] <= max(group[1:])):
             parser.error("--long-after-short 需要首条为最长输入，且至少一条短请求")
-    text = "".join(f"\ndef unit_{i}(source):\n    return source.get('case_{i*7919:08x}', '{i:06d}')\n"
-                   for i in range((max(map(max, groups)) + 14000) // 12))
-    corpus = tokenizer.encode(text, add_special_tokens=False, verbose=False)
+        if task:
+            if len(group) != 1:
+                parser.error("交付任务每组使用一个输入长度")
+            try:
+                validate_budget(group[0], output_tokens, max_len,
+                                cfg["engine"]["override-generation-config"]["max_new_tokens"])
+            except ValueError as exc:
+                parser.error(str(exc))
+    largest = max(map(max, groups))
+    if task:
+        corpus = archive(tokenizer, largest)
+    else:
+        text = "".join(f"\ndef unit_{i}(source):\n    return source.get('case_{i*7919:08x}', '{i:06d}')\n"
+                       for i in range((largest + 14000) // 12))
+        corpus = tokenizer.encode(text, add_special_tokens=False, verbose=False)
     all_ok = True
     for group in groups:
-        budgets = [min(args.output_tokens, max_len - length) for length in group]
-        # 单独复测某组时，输入内容与完整矩阵中的同组一致。
-        group_id = int.from_bytes(blake2s(str(group).encode(), digest_size=4).digest(), "big")
+        budgets = [min(output_tokens, max_len - length) for length in group]
+        # 自然任务在不同窗口下沿用同一组判定样本。合成容量组按输入长度取种子。
+        group_id = 0 if task else int.from_bytes(blake2s(str(group).encode(), digest_size=4).digest(), "big")
         for repetition in range(1, args.repeats + 1):
             seed = args.seed + group_id + repetition - 1
-            cases = [make_case(tokenizer, length, seed + i, corpus, budget,
-                               effort=args.reasoning_effort, linked_ledger=args.linked_ledger,
-                               reserve=800 if args.linked_ledger else 500)
-                     for i, (length, budget) in enumerate(zip(group, budgets))]
+            quality_check = None
+            if task:
+                case, expected_decisions = prepare_delivery(
+                    tokenizer, corpus, task | {"input": group[0], "budget": budgets[0]}, seed, args.reasoning_effort,
+                )
+                cases = [case]
+
+                def quality_check(answer, evidence):
+                    return validate_delivery(answer, task, evidence, expected_decisions)
+            else:
+                cases = [make_case(tokenizer, length, seed + i, corpus, budget,
+                                   effort=args.reasoning_effort, linked_ledger=args.linked_ledger,
+                                   reserve=800 if args.linked_ledger else 500)
+                         for i, (length, budget) in enumerate(zip(group, budgets))]
             for cache in (("cold", "warm") if args.warm else ("cold",)):
                 started = datetime.now().astimezone().isoformat(timespec="milliseconds")
                 result = run_group(cfg, cases, args.full_output, budgets, args.long_after_short,
-                                   effort=args.reasoning_effort)
+                                   effort=args.reasoning_effort, quality_check=quality_check)
                 passed = all(
                     r["status"] == 200 and r["done"] and not r["error"] and r["evidence"]
                     and r["input"] == target and (cache != "cold" or r["cached"] == 0)
                     and (not args.full_output or r["output"] == budget)
+                    and (not task or (r["finish_reason"] == "stop" and r["quality"]["complete"]))
                     for r, target, budget in zip(result["requests"], group, budgets)
                 )
                 result.update({
                     "label": args.label, "cache": cache, "targets": group, "seed": seed,
+                    "model": model_name(cfg), "max_model_len": max_len, "task": args.task,
+                    "kind": "capacity" if args.full_output else "workload" if task else "api",
                     "linked_ledger": args.linked_ledger, "reasoning_effort": args.reasoning_effort,
                     "started_at": started,
                     "repetition": repetition, "pass": passed, "output_budgets": budgets,

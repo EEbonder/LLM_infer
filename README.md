@@ -87,8 +87,10 @@ cd /path/to/your/project
 ```
 
 在模型菜单选「Qwen 本地 1M」。一百万是总预算，包含工具、历史与输出。普通子 Agent 使用 64K。
-此模式同时容纳一条运行请求和三条等待请求。TP4 在接近满窗的冷测中首字约 7 分 15 秒，
-命中同一长前缀时约 3 秒。调整或压缩历史可能重新预填充。
+此模式同时容纳一条运行请求和三条等待请求。为输出留出 16,384 tokens 时，模板化后的输入
+最多 983,616 tokens。该满窗样本冷测首 token 约 7 分钟、全程约 13 分钟。原样重放命中前缀后，
+首 token 约 3 秒、全程约 6 分钟。调整或压缩历史可能重新预填充。
+[长输出实测](docs/experiments/long-context-output.md#百万窗口的长输出与六轮开发)
 
 查看日志和显存用 `./scripts/serve_qwen.sh --long logs -f`、`./scripts/serve_qwen.sh --long gpu`。
 用完执行 `./scripts/serve_qwen.sh --long stop`。切回 256K 时再执行日常的 `./scripts/serve_qwen.sh start`。
@@ -118,9 +120,11 @@ Flash 本地」。主路由总预算 1,048,576、日常输出 8192，普通子�
 | 跟踪日志或检查显存 | `./scripts/serve_qwen.sh --deepseek logs -f` 或 `./scripts/serve_qwen.sh --deepseek gpu` |
 | 停止并释放八卡 | `./scripts/serve_qwen.sh --deepseek stop` |
 
-切换前等在途请求和子任务结束。Graph 的满窗冷请求实测首 token 约 59 秒，解码约 129 tokens/s。
-Turbo 对短任务提速更大，满窗实测曾出现约 1 秒的流式停顿。用完后先停止 DeepSeek，再执行原来的
-Qwen 启动命令恢复所需模式。权重、独立环境及对照见[DeepSeek 配置](configs/vllm-deepseek.yaml) · [实验结果](docs/experiments/deepseek-v41-flash.md)。
+切换前等在途请求和子任务结束。满窗冷测实际用 1,032,192 输入加 16,384 输出，Graph 和 Turbo 的
+首 token 都约 59 秒，整条请求分别约 185 秒和 99 秒。Turbo 的近满窗审计曾出现约 0.92 秒的
+流式停顿。用完后先停止 DeepSeek，再执行原来的 Qwen 启动命令恢复所需模式。
+[DeepSeek 配置](configs/vllm-deepseek.yaml) · [运行时与历史实验](docs/experiments/deepseek-v41-flash.md) ·
+[长输出实测](docs/experiments/long-context-output.md#百万窗口的长输出与六轮开发)
 
 ### DeepSeek 共享网关
 
@@ -403,7 +407,8 @@ py -3 "$QwenTools\dsh_qwen_remote.py" --base-url 'http://127.0.0.1:18050/v1'
 报告或代码确实需要更长正文时，用 `/model` 切到「Qwen 本地长输出」或「Qwen 远程长输出」。
 大型独立委派可要求 Agent 使用 `subagent_large`。完成后在模型菜单切回日常 256K 路由。
 窗口包括系统提示、历史、工具和输出。思考、工具调用与正文共用本轮输出预算。
-要给 16K 输出留满空间，模板化后的输入最多 245760 tokens。多文件改动可以分步用工具编辑和验收。
+日常 256K 窗口给 16K 输出留满空间时，模板化后的输入最多 245760 tokens。
+多文件改动可以分步用工具编辑和验收。
 
 服务器下次启动时从 [vllm.yaml](configs/vllm.yaml) 读取 16384-token 上限。
 本地 DSH 使用活动实例的配置，远程 DSH 从共享网关经过鉴权的 `/v1/models` 读取

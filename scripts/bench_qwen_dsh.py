@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from contextlib import suppress
 from datetime import datetime
 import json
 import os
@@ -16,10 +17,10 @@ import yaml
 
 from dsh_qwen import render_patch
 from dsh_qwen_config import PRESET, REMOTE_KEY_ENV, REMOTE_PRESET, render_remote_connection
-from qwen_service import CONFIG, ROOT, Service, api_key, base_url, check_api, load_config
+from qwen_service import CONFIG, ROOT, Service, api_key, base_url, check_api, gpu_info, load_config, model_name
 
 
-def fixture(workspace: Path, user: int):
+def fixture(workspace: Path, user: int, *, long_session: bool = False):
     price = 180 + 10 * user
     (workspace / "project.py").write_text(
         "from billing import total_cents\n\n"
@@ -41,6 +42,36 @@ def fixture(workspace: Path, user: int):
         "        with self.assertRaises(ValueError):\n"
         f"            charge(3, {price}, 101)\n",
     )
+    if long_session:
+        # 最终验收用例在续轮才放入工作区，避免提前暴露后续需求。
+        (workspace.parent / "acceptance.py").write_text(
+            "import unittest\nfrom project import charge, charge_invoice\n\n"
+            "class AcceptanceTests(unittest.TestCase):\n"
+            "    def test_keeps_per_line_rounding(self):\n"
+            "        self.assertEqual(charge_invoice([(1, 101, 50), (1, 101, 50)]), 102)\n\n"
+            "    def test_zero_quantity(self):\n"
+            "        self.assertEqual(charge(0, 101, 100), 0)\n"
+            "        self.assertEqual(charge_invoice([]), 0)\n\n"
+            "    def test_rejects_negative_quantity(self):\n"
+            "        with self.assertRaises(ValueError):\n"
+            "            charge(-1, 101, 25)\n"
+            "        with self.assertRaises(ValueError):\n"
+            "            charge_invoice([(1, 101, 50), (-1, 101, 25)])\n"
+        )
+
+
+def summarize_turns(turns: list[dict], requests: list[dict]) -> list[dict]:
+    result = []
+    for turn in turns:
+        calls = [row for row in requests if row.get("turn") == turn["turn"]]
+        used = [row for row in calls if row["usage_reported"] and row["output"] is not None]
+        result.append(turn | {
+            "model_requests": len(calls), "usage_samples": len(used),
+            "output_tokens": sum(row["output"] for row in used) if used else None,
+            "peak_input_tokens": max((row["input"] for row in used if row["input"] is not None), default=None),
+            "cached_input_tokens": sum(row["cached"] for row in used) if used else None,
+        })
+    return result
 
 
 def configure_dsh(run: Path, executable: str, url: str, spec, cfg: dict, direct: bool):
@@ -72,6 +103,7 @@ def configure_dsh(run: Path, executable: str, url: str, spec, cfg: dict, direct:
         {"insert": [
             {"id": "qwen-dsh-workload", "name": (ROOT / "tests/fixtures/dsh_workload.mjs").as_uri(),
              "config": {"compact": spec.get("compact", False), "children": children,
+                        "longSession": spec.get("long_session", False),
                         "forkHistory": spec.get("fork_history", 0), "route": route,
                         "contextWindow": engine["max-model-len"],
                         "compactionRatio": dsh["compaction"],
@@ -94,7 +126,7 @@ async def dsh_work(url, key, user, spec, rows, workflows, *, cfg: dict, direct: 
         run = Path(temporary)
         workspace = run / "workspace"
         workspace.mkdir()
-        fixture(workspace, user)
+        fixture(workspace, user, long_session=spec.get("long_session", False))
         patch = configure_dsh(run, executable, url, spec, cfg, direct)
         result_path = run / "result.jsonl"
         env = os.environ | {
@@ -108,6 +140,7 @@ async def dsh_work(url, key, user, spec, rows, workflows, *, cfg: dict, direct: 
             "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost",
         }
         begin = perf_counter()
+        cancelled = False
         with (run / "dsh.log").open("w") as log:
             process = await asyncio.create_subprocess_exec(
                 executable, "--profile", "dsh-tui", "--patch", str(patch),
@@ -117,6 +150,7 @@ async def dsh_work(url, key, user, spec, rows, workflows, *, cfg: dict, direct: 
             try:
                 await process.wait()
             except asyncio.CancelledError:
+                cancelled = True
                 if process.returncode is None:
                     try:
                         os.killpg(process.pid, signal.SIGTERM)
@@ -126,19 +160,29 @@ async def dsh_work(url, key, user, spec, rows, workflows, *, cfg: dict, direct: 
                         await process.wait()
                     except ProcessLookupError:
                         pass
-                workflows.append({"user": user, "source": "dsh-sdk", "complete": False,
-                                  "error": "cancelled", "elapsed_s": perf_counter() - begin})
                 raise
-        fields = [json.loads(line) for line in result_path.read_text().splitlines()] if result_path.exists() else []
-        for row in fields:
-            if row["kind"] == "request":
-                rows.append(row | {"user": user, "source": "dsh-sdk"})
-        final = next((row for row in fields if row["kind"] == "workflow"), {})
-        workflows.append({
-            **final, "user": user, "source": "dsh-sdk", "elapsed_s": round(perf_counter() - begin, 4),
-            "complete": bool(final.get("complete") and process.returncode == 0),
-            "exit_code": process.returncode, **({"error": "dsh_process_failed"} if not final else {}),
-        })
+            finally:
+                records = result_path.read_text().splitlines(keepends=True) if result_path.exists() else []
+                fields = [json.loads(line) for line in records if line.endswith("\n")]
+                requests = [row for row in fields if row["kind"] == "request"]
+                rows.extend(row | {"user": user, "source": "dsh-sdk"} for row in requests)
+                final = next((row for row in fields if row["kind"] == "workflow"), {})
+                turns = summarize_turns([row for row in fields if row["kind"] == "turn"], requests)
+                workflows.append({
+                    **final, "user": user, "source": "dsh-sdk", "elapsed_s": round(perf_counter() - begin, 4),
+                    "complete": bool(final.get("complete") and process.returncode == 0),
+                    "exit_code": process.returncode,
+                    **({"turns": turns} if turns else {}),
+                    **({"error": "cancelled" if cancelled else "dsh_process_failed"} if not final else {}),
+                })
+
+
+async def sample_gpu_peak(gpus: list[int], peak: dict[int, int]):
+    while True:
+        readings = await asyncio.to_thread(gpu_info)
+        for gpu in gpus:
+            peak[gpu] = max(peak.get(gpu, 0), int(readings[gpu][1]))
+        await asyncio.sleep(1)
 
 
 async def run_direct(args):
@@ -150,11 +194,14 @@ async def run_direct(args):
     check_api(cfg)
     if not 0 <= args.fork_history < cfg["engine"]["max-model-len"] * cfg["dsh"]["compaction"] - 8192:
         raise ValueError("Fork 合成历史须给工具、对话和输出保留空间，并低于压缩阈值")
-    spec = {"children": args.children, "fork_history": args.fork_history, "compact": args.compact}
+    spec = {"children": args.children, "fork_history": args.fork_history, "compact": args.compact,
+            "long_session": args.long_session}
     rows, workflows = [], []
+    peak = {}
     started = datetime.now().astimezone().isoformat(timespec="seconds")
     with api_client(cfg, timeout=5) as client:
         before, old_buckets = read_metrics(client)
+        sampler = asyncio.create_task(sample_gpu_peak(cfg["service"]["gpus"], peak))
         try:
             await asyncio.wait_for(
                 dsh_work(base_url(cfg) + "/v1", api_key(cfg), 0, spec, rows, workflows,
@@ -162,8 +209,14 @@ async def run_direct(args):
                 timeout=args.timeout,
             )
         except TimeoutError:
-            if not workflows:
+            if workflows:
+                workflows[0]["error"] = "scenario_deadline"
+            else:
                 workflows.append({"complete": False, "error": "scenario_deadline"})
+        finally:
+            sampler.cancel()
+            with suppress(asyncio.CancelledError):
+                await sampler
         after, new_buckets = read_metrics(client)
     for row in rows:
         row["chunk_gap_ms"] = samples(row.pop("_gaps"))
@@ -171,6 +224,7 @@ async def run_direct(args):
              for name in after if name.endswith(("_total", "_sum", "_count"))}
     data = {
         "label": args.label, "started_at": started, "gpus": cfg["service"]["gpus"],
+        "model": model_name(cfg), "max_model_len": cfg["engine"]["max-model-len"], "gpu_peak_MiB": peak,
         "tp": cfg["engine"]["tensor-parallel-size"], **spec, "requests": rows, "workflows": workflows,
         "metrics_delta": delta, "engine_histograms": summarize_engine(delta, old_buckets, new_buckets),
     }
@@ -187,11 +241,16 @@ def main():
     parser.add_argument("--children", type=int, choices=(1, 2, 3), default=3)
     parser.add_argument("--fork-history", type=int, default=0,
                         help="Fork 前添加的合成历史大小，实际输入以服务端为准")
-    parser.add_argument("--compact", action="store_true")
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--compact", action="store_true")
+    scenario.add_argument("--long-session", action="store_true", help="在同一会话中运行六轮开发及压缩续接")
     parser.add_argument("--timeout", type=float, default=360)
     parser.add_argument("--label")
     parser.add_argument("--output", type=Path, required=True)
-    return asyncio.run(run_direct(parser.parse_args()))
+    args = parser.parse_args()
+    if args.long_session and args.fork_history:
+        parser.error("六轮开发使用同一会话追加历史")
+    return asyncio.run(run_direct(args))
 
 
 if __name__ == "__main__":

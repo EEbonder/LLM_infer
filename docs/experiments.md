@@ -93,6 +93,18 @@ TP4×2 将带 192K 台账的四人长任务从 429.75 缩到 287.25 秒，适合
 
 详细容量、内容质量、并发影响和多轮工作流见[长上下文与输出报告](experiments/long-context-output.md)。
 
+### 百万窗口补测
+
+2026-11-24 用 Qwen 1M TP4、DeepSeek Graph TP8 和 Turbo TP8 各测一次 128K 输入加 8K 实际输出，
+再冷、热各测一次百万窗口加 16K 实际输出。三组的冷满窗分别耗时 777.47、185.29 和 99.22 秒，
+原样重放分别为 357.95、130.33 和 38.18 秒。六条 192K 自然审计有五条通过，实际输出
+9,234–14,963 tokens。三条近满窗审计均未完成验收，Qwen 的判定有误，DeepSeek 两组因预算截断。
+
+同一六轮 DSH 开发任务中，Graph 和 Turbo 通过压缩后续接、测试及交接，耗时 268.49 和 205.49 秒。
+Qwen 也在压缩后续接编辑，最终测试回执、发布编号和交接报告未通过。
+[完整结果与复现](experiments/long-context-output.md#百万窗口的长输出与六轮开发) ·
+[27 条 JSONL](experiments/long-output-1m-20261124.jsonl)
+
 ## DSH 与客户端验收
 
 历史单实例完成过三子 Agent 重叠、Fork 长历史复用和摘要续轮。共享网关下两位真实 DSH
@@ -123,4 +135,5 @@ TP4×2 将带 192K 台账的四人长任务从 429.75 缩到 287.25 秒，适合
 - [短请求拓扑复现](experiments/gpu-topology.md#复现共享短负载) · [共享原始数据](shared-api-validation-20261122.jsonl)
 - [长输出与 DSH 复现](experiments/long-context-output.md#复现) · [历史长输出原始数据](long-output-validation-20261122.jsonl)
 - [本轮预算与协议原始数据](experiments/output-budget-20261122.jsonl)
+- [百万窗口长输出与六轮开发复现](experiments/long-context-output.md#复现百万窗口补测)
 - [本轮拓扑实测与回归 JSONL](experiments/gpu-topology-sustained-20261123.jsonl)

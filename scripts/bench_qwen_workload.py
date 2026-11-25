@@ -106,7 +106,7 @@ def decision_ledger(count, seed):
     return instructions + "\n".join(cases), expected
 
 
-def prepare_job(tokenizer, corpus, name, task, user, offset, effort):
+def prepare_delivery(tokenizer, corpus, task: dict, seed: int, effort):
     sections = ", ".join(task["sections"])
     functions = ", ".join(task.get("functions", []))
     instructions = (
@@ -115,14 +115,19 @@ def prepare_job(tokenizer, corpus, name, task, user, offset, effort):
         "Do not call any tools in this initial delivery. Use the codes as the first JSON object, "
         f"and put {COMPLETE} on the final line only when the delivery is complete."
     )
-    seed = int.from_bytes(blake2s(f"{name}:{user}".encode(), digest_size=4).digest(), "big")
     expected_decisions = {}
     if count := task.get("decision_cases"):
         ledger, expected_decisions = decision_ledger(count, seed)
         instructions += "\n" + ledger
     reserve = max(1152, len(tokenizer.encode(instructions, add_special_tokens=False, verbose=False)) + 650)
-    messages, evidence, salt = make_case(tokenizer, task["input"], seed, corpus, task["budget"],
-                                        task=instructions, effort=effort, reserve=reserve)
+    case = make_case(tokenizer, task["input"], seed, corpus, task["budget"],
+                     task=instructions, effort=effort, reserve=reserve)
+    return case, expected_decisions
+
+
+def prepare_job(tokenizer, corpus, name, task, user, offset, effort):
+    seed = int.from_bytes(blake2s(f"{name}:{user}".encode(), digest_size=4).digest(), "big")
+    (messages, evidence, salt), expected_decisions = prepare_delivery(tokenizer, corpus, task, seed, effort)
     return Job(user, f"u{user}-{name}", task["input"], offset, messages, task["budget"], evidence), salt, expected_decisions
 
 

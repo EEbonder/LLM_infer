@@ -186,6 +186,94 @@ Windows 的真实网络与 TUI 接入仍待在客户端验收。
 线性状态和分页会改变峰值。4～6 人同时生成满 16K 或 32K 的尾延迟及超时率待单独测量。
 日常主 Agent 保持 8K，大型任务显式选 16K。32K 只用于隔离实验，600 秒的生产超时保持。
 
+## 百万窗口的长输出与六轮开发
+
+2026-11-24 在 A100 80GB 服务器上依次运行三个独立回环实例。Qwen 1M 使用 TP4 YaRN，
+窗口为 1,000,000，权重走 FP8 Marlin，全注意力 KV 为 BF16。DeepSeek V4.1 Flash 使用 TP8、
+1,048,576 原生窗口和 FP8 KV。三组均为单活动序列的 `FULL_DECODE_ONLY`，Turbo 使用
+固定 5 草稿的 DSpark。Qwen 用 `infer` 的 vLLM 0.34.0，DeepSeek 用
+0.34.0rc1.dev1174+g179ebd989 的独立运行时。三组的单次输出上限都是 16,384 tokens。
+[Qwen 百万配置](../../configs/vllm-long.yaml) · [DeepSeek Graph](../../configs/vllm-deepseek.yaml) · [DSpark](../../configs/vllm-deepseek-turbo.yaml)
+
+HTTP 请求使用 Chat Completions SSE，关闭思考，温度 0。输入由各模型的 tokenizer 按聊天模板
+计算，再从服务端 `usage` 核对。客户端 TTFT 计至第一个有效 SSE 增量，TPOT 用首尾增量间隔除以
+实际输出 tokens 减一，E2E 包含整条流。SSE 的间隔按增量分块测量，单个块可含多个 tokens。
+引擎排队、预填充、生成、前缀命中与抢占另取 `/metrics`，资源等待与启动耗时在计时之外。
+三组均通过健康、鉴权、非流式、流式、工具回传和思考分流烟测。
+
+### 固定 8K 与 16K 输出
+
+容量用例设 `min_tokens` 等于预算并忽略 EOS，各行一条。冷测使用新前缀盐，热测原样重放
+同一请求。九条均完成前中尾取证，实际输出达到预算，结束原因为 `length`。
+
+| 配置 | 前缀 | 实际输入 + 输出 | 命中 tokens | TTFT s | TPOT ms | E2E s | KV 峰值 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen 1M TP4 | 冷 | 131,072 + 8,192 | 0 | 18.14 | 10.34 | 102.82 | 4.01% |
+| Qwen 1M TP4 | 冷 | 983,616 + 16,384 | 0 | 422.68 | 21.65 | 777.47 | 28.27% |
+| Qwen 1M TP4 | 热 | 983,616 + 16,384 | 983,424 | 2.99 | 21.67 | 357.95 | 28.27% |
+| DeepSeek Graph TP8 | 冷 | 131,072 + 8,192 | 0 | 5.94 | 7.18 | 64.76 | 1.53% |
+| DeepSeek Graph TP8 | 冷 | 1,032,192 + 16,384 | 0 | 58.17 | 7.76 | 185.29 | 5.56% |
+| DeepSeek Graph TP8 | 热 | 1,032,192 + 16,384 | 1,032,064 | 3.24 | 7.76 | 130.33 | 4.64% |
+| DeepSeek Turbo TP8 | 冷 | 131,072 + 8,192 | 0 | 6.34 | 2.41 | 26.09 | 1.87% |
+| DeepSeek Turbo TP8 | 冷 | 1,032,192 + 16,384 | 0 | 59.09 | 2.45 | 99.22 | 6.24% |
+| DeepSeek Turbo TP8 | 热 | 1,032,192 + 16,384 | 1,032,064 | 3.28 | 2.13 | 38.18 | 5.10% |
+
+满窗冷测中，Qwen 的引擎预填充耗时 420.52 秒，重放后解码仍约 355 秒。DeepSeek Turbo 的冷测
+解码达到 408.50 tokens/s，约为 Graph 的 3.17 倍。Turbo 冷测接受 12,980 / 17,010 个草稿 tokens，
+热测接受 13,431 / 14,755，接受率分别为 76.31% 和 91.03%。三个实例的容量与自然样本
+单卡显存峰值分别为 65,094、80,606 和 80,484 MiB。KV 百分比以各引擎的池容量为分母。
+24 条 HTTP 长输出请求均返回 200，三组 HTTP 和 DSH 运行中观测到的 KV 抢占数均为 0。
+
+### 自然生成的代码与审计
+
+复用既有 `modules64` 与 `synthesis192-extended` 任务。模块用例检查 Python 语法、接口、章节和完成标记。
+审计用例检查 224 条计算判定及报告结构。64K、192K 各用两个固定种子独立冷测，近满窗审计使用
+第一个审计种子和新的前缀盐。所有样本的前中尾取证通过。
+
+| 配置 | 任务 / 种子 | 实际输入 | 实际输出 / 预算 | 结束 | TTFT s | TPOT ms | E2E s | 交付检查 |
+| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | --- |
+| Qwen 1M TP4 | 模块 / 1947 | 65,536 | 6,139 / 8,192 | `stop` | 7.76 | 9.52 | 66.23 | 通过，8 段 Python |
+| Qwen 1M TP4 | 模块 / 1948 | 65,536 | 6,175 / 8,192 | `stop` | 7.74 | 9.52 | 66.56 | 缺 `test_round_trip` |
+| Qwen 1M TP4 | 审计 / 1947 | 196,608 | 13,498 / 16,384 | `stop` | 32.01 | 11.02 | 180.74 | 217/224 |
+| Qwen 1M TP4 | 审计 / 1948 | 196,608 | 14,963 / 16,384 | `stop` | 32.01 | 11.01 | 196.76 | 通过，224/224 |
+| Qwen 1M TP4 | 近满窗审计 / 1947 | 983,616 | 15,043 / 16,384 | `stop` | 423.14 | 21.71 | 749.73 | 217/224 |
+| DeepSeek Graph TP8 | 模块 / 1947 | 65,536 | 7,812 / 8,192 | `stop` | 2.96 | 7.10 | 58.47 | 通过，8 段 Python |
+| DeepSeek Graph TP8 | 模块 / 1948 | 65,536 | 8,192 / 8,192 | `length` | 2.91 | 7.11 | 61.14 | 缺章节、测试与完成标记 |
+| DeepSeek Graph TP8 | 审计 / 1947 | 196,608 | 9,234 / 16,384 | `stop` | 8.99 | 7.19 | 75.43 | 通过，224/224 |
+| DeepSeek Graph TP8 | 审计 / 1948 | 196,608 | 11,652 / 16,384 | `stop` | 9.01 | 7.19 | 92.86 | 通过，224/224 |
+| DeepSeek Graph TP8 | 近满窗审计 / 1947 | 1,032,192 | 16,384 / 16,384 | `length` | 58.54 | 7.74 | 185.29 | 224/224，缺 6 节与完成标记 |
+| DeepSeek Turbo TP8 | 模块 / 1947 | 65,536 | 8,192 / 8,192 | `length` | 3.01 | 1.92 | 18.73 | 缺完成标记 |
+| DeepSeek Turbo TP8 | 模块 / 1948 | 65,536 | 7,944 / 8,192 | `stop` | 2.94 | 1.91 | 18.12 | 通过，8 段 Python |
+| DeepSeek Turbo TP8 | 审计 / 1947 | 196,608 | 10,400 / 16,384 | `stop` | 9.17 | 1.97 | 29.70 | 通过，224/224 |
+| DeepSeek Turbo TP8 | 审计 / 1948 | 196,608 | 12,025 / 16,384 | `stop` | 9.16 | 1.89 | 31.83 | 通过，224/224 |
+| DeepSeek Turbo TP8 | 近满窗审计 / 1947 | 1,032,192 | 16,384 / 16,384 | `length` | 59.47 | 2.23 | 95.97 | 224/224，缺 1 节与完成标记 |
+
+近满窗审计的三份报告均未通过完整交付。Qwen 自然结束，七条判定错误。DeepSeek 的判定均正确，
+但 Graph 和 Turbo 都在预算处截断。近满窗审计中，Turbo 的 SSE 分块间隔 P95 为 12.20 ms
+（2,950 个间隔），最大 921.01 ms。Graph 的同任务 P95 为 8.09 ms（16,376 个间隔），最大 40.76 ms。
+
+### DSH 六轮开发与自动压缩
+
+服务端 DSH SDK 0.1.5-rc.1 在同一会话中操作临时 Python 项目。任务从复现两个基础测试失败开始，
+用两个只读子 Agent 调查，再分步修结算、增加批量接口与回归用例。逐轮增加合成归档，直到触发设为 90%
+的自动压缩阈值。最后一轮按新需求再次编辑、运行受保护的验收用例，再找回首轮发布编号并写交接。
+主 Agent 每次模型调用预算为 8192，子 Agent 为 4096。
+
+| 配置 | 第五轮峰值输入 | 压缩轮次 | 模型调用 | 六轮累计输出 | 第六轮累计输出 | 最后一条回复 | 工作流耗时 | 交付 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Qwen 1M TP4 | 937,306 | 6 | 40 | 12,652 | 5,841 | 4 | 644.46 s | 未通过 |
+| DeepSeek Graph TP8 | 987,376 | 6 | 57 | 21,716 | 8,407 | 535 | 268.49 s | 通过 |
+| DeepSeek Turbo TP8 | 985,932 | 5 | 55 | 32,663 | 17,611 | 474 | 205.49 s | 通过 |
+
+累计输出取所有带 usage 的模型调用，包含工具参数、子 Agent 和压缩摘要，与引擎生成计数一致。
+最后一条回复列出 SDK 报告的输出 token 数，交接的自动判据为章节、发布编号和完成标记，提示中的字数仅为目标。
+Qwen 完成前四轮的测试检查，也在压缩后修改了代码，最终测试证据、发布编号和交接报告仍未达标。
+DeepSeek 两组均通过最后的八条测试、编号和交接检查。
+全部调用使用本地提供方，三组均观测到两个子 Agent 和最多三条 SDK 流，实例按单序列排队。
+
+每种配置各跑一次六轮任务。合成填充用于触发压缩，工具读写、运行测试及续接在实际 SDK 里执行。
+性能结果适用于单用户服务器回环，百万窗口下的多人持续输出与 Windows 桌面接入仍待实测。
+
 ## 复现
 
 以下在服务器项目根目录执行。先用 `nvidia-smi` 和服务 `status`
@@ -270,11 +358,87 @@ PY
 API 回归用 `scripts/smoke_qwen_api.py --gateway http://127.0.0.1:18055/v1`，
 追加 `--responses` 单测 Responses。
 
+### 复现百万窗口补测
+
+在服务器项目根目录执行。每次选择一个 profile，确认对应 GPU 与实验端口空闲。复测使用
+独立的服务名、回环端口与密钥。Qwen 使用 Conda `infer`，DeepSeek 的 tokenizer 与权重由
+独立运行时加载。以下选择 Qwen，把 `profile` 改成 `deepseek-graph` 或
+`deepseek-turbo` 可复测另外两组。
+
+```bash
+cd /mnt/data2/yxj/LLM_infer
+umask 077
+profile=qwen-1m-tp4
+py=/mnt/data2/yxj/conda/envs/infer/bin/python
+engine_py="$py"
+port=18239
+near=983616
+case "$profile" in
+  deepseek-graph|deepseek-turbo)
+    engine_py=/mnt/data2/yxj/.local/share/llm-infer/venvs/deepseek-v41-sm80/bin/python
+    near=1032192
+    port=18242
+    if [ "$profile" = deepseek-turbo ]; then port=18243; fi
+    ;;
+esac
+run_dir=$(mktemp -d)
+cfg="$run_dir/engine.yaml"
+PYTHONPATH=scripts "$py" -B - "$profile" "$cfg" "$port" <<'PY'
+import sys
+from pathlib import Path
+
+import yaml
+from qwen_service import DEEPSEEK_CONFIG, LONG_OVERLAY, load_config
+
+profile, target, port = sys.argv[1:]
+path = Path(target)
+if profile == "qwen-1m-tp4":
+    cfg = load_config(overlay=LONG_OVERLAY)
+else:
+    cfg = load_config(DEEPSEEK_CONFIG, mode="turbo" if profile == "deepseek-turbo" else None)
+cfg["service"].update(
+    name=f"{profile}-long-output-{path.parent.name.replace('.', '-')}",
+    **{"key-file": str(path.with_suffix(".key"))},
+)
+cfg["engine"].update(host="127.0.0.1", port=int(port))
+path.write_text(yaml.safe_dump(cfg))
+PY
+./scripts/serve_qwen.sh --config "$cfg" gpu
+./scripts/serve_qwen.sh --config "$cfg" start
+```
+
+确认 `health` 成功后运行测量。容量样本的第二次满窗请求立即复用第一次的盐与内容。
+自然交付每次都使用新盐，64K 与 192K 各两个固定种子，近满窗沿用 192K 的第一个种子。
+使用绝对 `run_dir` 可在重连后定位结果。
+
+```bash
+./scripts/serve_qwen.sh --config "$cfg" health
+timeout -k 20s 180s "$py" -B scripts/smoke_qwen_api.py --config "$cfg"
+bench=("$engine_py" -B scripts/bench_qwen_api.py --config "$cfg" --label "$profile")
+timeout -k 20s 1200s "${bench[@]}" --group 131072 --output-tokens 8192 \
+  --full-output --output "$run_dir/capacity-128k.jsonl"
+timeout -k 20s 2400s "${bench[@]}" --group "$near" --output-tokens 16384 \
+  --full-output --warm --output "$run_dir/capacity-near.jsonl"
+timeout -k 20s 1500s "${bench[@]}" --task modules64 --repeats 2 \
+  --output "$run_dir/modules64.jsonl"
+timeout -k 20s 1800s "${bench[@]}" --task synthesis192-extended --repeats 2 \
+  --output "$run_dir/synthesis192.jsonl"
+timeout -k 20s 1800s "${bench[@]}" --task synthesis192-extended --group "$near" \
+  --output "$run_dir/synthesis-near.jsonl"
+timeout -k 20s 2820s "$py" -B scripts/bench_qwen_dsh.py --config "$cfg" \
+  --long-session --children 2 --timeout 2700 --label "$profile" --output "$run_dir/dsh.jsonl"
+./scripts/serve_qwen.sh --config "$cfg" stop
+```
+
+用独立命令或在 tmux 内顺序执行。质量未通过时基准返回 1 并写入 JSONL，后续测试可照常执行。
+长会话会在临时工作区运行文件编辑与单元测试，退出后回收临时工件。JSONL 保留各轮指标和验收状态。
+
 ## 原始数据
 
 | 原始记录 | 可核对的字段 |
 | --- | --- |
 | [long-output-validation-20261122.jsonl](../long-output-validation-20261122.jsonl) | 28 条记录。按 `kind`、`scenario` 与 `trial` 区分工作负载、校准和容量，查 `requests`、`engine`、`stats`、`workflows` 及适用的 `dsh_sdk`。 |
 | [output-budget-20261122.jsonl](output-budget-20261122.jsonl) | 本轮 15 条记录，包含四档容量、API 字段和双协议烟测、真实 DSH 及取消。容量行的 `requests`、`engine`、`stats` 可核对实际计数。 |
+| [long-output-1m-20261124.jsonl](long-output-1m-20261124.jsonl) | 27 条百万窗口补测记录，按 `profile` 和 `scenario` 筛选。`requests` 保存实际输出、结束、时间和检查分数，`metrics_delta` 保存引擎计数，`workflows[].turns` 保存 DSH 每轮输入峰值、生成量和压缩事件。 |
 
 历史 JSONL 中的路径及标签沿用当时配置。旧 `--group` 契约、API 烟测和六项工作负载单元测试在历史长输出批次通过。
