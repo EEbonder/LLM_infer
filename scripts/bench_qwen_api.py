@@ -21,6 +21,9 @@ from qwen_service import CONFIG, ROOT, Service, api_client, gpu_info, load_confi
 
 GAUGES = (
     "vllm:num_requests_running", "vllm:num_requests_waiting", "vllm:kv_cache_usage_perc",
+    "sglang:num_running_reqs", "sglang:num_queue_reqs", "sglang:full_token_usage",
+    "sglang:token_usage", "sglang:mamba_usage", "sglang:spec_accept_length", "sglang:spec_accept_rate",
+    "sglang:max_total_num_tokens", "sglang:startup_time_seconds", "sglang:startup_cuda_graph_time_seconds",
 )
 COUNTERS = (
     "vllm:num_preemptions_total", "vllm:prefix_cache_hits_total",
@@ -28,13 +31,30 @@ COUNTERS = (
     "vllm:prompt_tokens_total", "vllm:generation_tokens_total",
     "vllm:spec_decode_num_drafts_total", "vllm:spec_decode_num_draft_tokens_total",
     "vllm:spec_decode_num_accepted_tokens_total",
+    "sglang:prompt_tokens_total", "sglang:generation_tokens_total", "sglang:cached_tokens_total",
+    "sglang:num_retracted_requests_total", "sglang:num_aborted_requests_total",
+    "sglang:cuda_graph_passes_total", "sglang:spec_verify_calls_total",
 )
 HISTOGRAMS = (
     "vllm:time_to_first_token_seconds", "vllm:request_time_per_output_token_seconds",
     "vllm:inter_token_latency_seconds", "vllm:e2e_request_latency_seconds",
     "vllm:request_queue_time_seconds", "vllm:request_prefill_time_seconds",
     "vllm:request_decode_time_seconds", "vllm:request_prefill_kv_computed_tokens",
+    "sglang:time_to_first_token_seconds", "sglang:inter_token_latency_seconds",
+    "sglang:e2e_request_latency_seconds", "sglang:queue_time_seconds",
 )
+
+ENGINE_GAUGES = {
+    "num_requests_running": ("vllm:num_requests_running", "sglang:num_running_reqs"),
+    "num_requests_waiting": ("vllm:num_requests_waiting", "sglang:num_queue_reqs"),
+    "kv_cache_usage_perc": ("vllm:kv_cache_usage_perc", "sglang:full_token_usage"),
+}
+
+
+def common_gauges(metrics: dict[str, float]) -> dict[str, float]:
+    # 引擎内部指标保留原名，只对通用峰值字段做映射。
+    return {name: metrics[source] for name, sources in ENGINE_GAUGES.items()
+            for source in sources if source in metrics}
 
 
 def read_metrics(client, include_histograms=True):
@@ -245,6 +265,7 @@ class ChatStream:
         self.first = self.last = None
         self.usage = {}
         self.metrics = {}
+        self.spec_tokens = {}
         self.finish_reason = self.error = None
         self.done = False
 
@@ -259,6 +280,9 @@ class ChatStream:
             event = json.loads(line[6:])
             self.usage = event.get("usage") or self.usage
             self.metrics = event.get("metrics") or self.metrics
+            spec = (event.get("sglext") or {}).get("spec_tokens_details")
+            if isinstance(spec, dict):
+                self.spec_tokens = spec
             if error := event.get("error"):
                 self.error = error.get("code") or error.get("type") or "stream_error"
             for choice in event.get("choices", []):
@@ -288,7 +312,9 @@ class ChatStream:
     def stats(self, start: float):
         elapsed = perf_counter() - start
         generated = self.usage.get("completion_tokens") or 0
-        reasoning = (self.usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+        reasoning = (self.usage.get("completion_tokens_details") or {}).get(
+            "reasoning_tokens", self.usage.get("reasoning_tokens")
+        )
         decode = self.last - self.first if self.first is not None else 0
         return {
             "input": self.usage.get("prompt_tokens"), "output": generated,
@@ -310,6 +336,7 @@ class ChatStream:
             "elapsed_s": round(elapsed, 4),
             "done": self.done, "finish_reason": self.finish_reason, "error": self.error,
             **({"server_metrics": self.metrics} if self.metrics else {}),
+            **({"sglang_speculative": self.spec_tokens} if self.spec_tokens else {}),
         }
 
 
@@ -336,6 +363,8 @@ def request(cfg, case, *, wait=None, fill_output=False, output_tokens=256, epoch
                 body["chat_template_kwargs"]["reasoning_effort"] = effort
             if fill_output:
                 body.update(min_tokens=output_tokens, ignore_eos=True)
+            if cfg["engine"].get("speculative-config") and cfg["service"].get("backend") == "sglang":
+                body["return_spec_tokens_details"] = True
             with client.stream("POST", "/v1/chat/completions", json=body) as stream:
                 status = stream.status_code
                 if status != 200:
@@ -405,13 +434,15 @@ def run_group(cfg, cases, fill_output=False, budgets=None, long_after_short=Fals
         after, after_buckets = read_metrics(metrics_client)
     delta = {name: after[name] - before.get(name, 0)
              for name in after if name.endswith(("_total", "_sum", "_count"))}
+    peaks = common_gauges(peak_metrics)
     return {
         "requests": results, "gpu_peak_MiB": peak_memory,
         "gpu_util_sample_median_pct": {index: median(values) for index, values in util_samples.items()},
         "gpu_util_sample_peak_pct": {index: max(values) for index, values in util_samples.items()},
-        "peak_running": peak_metrics.get("vllm:num_requests_running", 0),
-        "peak_waiting": peak_metrics.get("vllm:num_requests_waiting", 0),
-        "peak_kv_fraction": peak_metrics.get("vllm:kv_cache_usage_perc"),
+        "peak_running": peaks.get("num_requests_running"),
+        "peak_waiting": peaks.get("num_requests_waiting"),
+        "peak_kv_fraction": peaks.get("kv_cache_usage_perc"),
+        "native_peaks": peak_metrics,
         "elapsed_s": round(elapsed, 4),
         "group_output_tokens_s": round(sum(row["output"] for row in results) / elapsed, 3),
         "metrics_delta": delta,
@@ -441,6 +472,8 @@ def main():
     parser.add_argument("--output", type=Path, help="带实测指标的 JSONL 文件")
     args = parser.parse_args()
     cfg = Service(load_config(args.config, args.overlay)).active_config()
+    prefill_batch = cfg["engine"]["max-num-batched-tokens"]
+    sglang = cfg.get("sglang")
     tokenizer = load_tokenizer(cfg)
     task = None
     if args.task:
@@ -526,8 +559,9 @@ def main():
                     "enforce_eager": cfg["engine"].get("enforce-eager", False),
                     "graph_mode": cfg["engine"].get("compilation-config", {}).get("cudagraph_mode"),
                     "speculative_config": cfg["engine"].get("speculative-config"),
-                    "prefill_batch": cfg["engine"]["max-num-batched-tokens"],
-                    "long_prefill_limit": cfg["engine"].get("long-prefill-token-threshold", 0),
+                    "prefill_batch": prefill_batch,
+                    "long_prefill_limit": None if sglang else cfg["engine"].get("long-prefill-token-threshold", 0),
+                    **({"prefill_chunk": sglang.get("chunk", prefill_batch)} if sglang else {}),
                 })
                 line = json.dumps(result, ensure_ascii=False)
                 print(line, flush=True)

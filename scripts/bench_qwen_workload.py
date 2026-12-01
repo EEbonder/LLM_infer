@@ -214,11 +214,11 @@ async def measure(cluster, manifest, metrics, action, deadline, check, rows):
         old_values, old_buckets = before[node]
         delta = {name: value - old_values.get(name, 0) for name, value in values.items()
                  if name.endswith(("_total", "_count", "_sum"))}
-        tokens = delta.get("vllm:generation_tokens_total", 0)
+        tokens = delta.get("vllm:generation_tokens_total", delta.get("sglang:generation_tokens_total"))
         engines[node] = {
             "counters": {name: value for name, value in delta.items() if name.endswith("_total")},
             "histograms": summarize_engine(delta, old_buckets, buckets),
-            "output_tokens_s": round(tokens / elapsed, 3),
+            "output_tokens_s": round(tokens / elapsed, 3) if tokens is not None else None,
         }
     observed["gpu_util_median_pct"] = {i: median(values) for i, values in utilization.items()}
     return elapsed, error, observed, engines

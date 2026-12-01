@@ -12,7 +12,7 @@ from time import perf_counter
 import httpx
 from transformers import AutoTokenizer
 
-from bench_qwen_api import ChatStream, compare_evidence, make_case, parse_metrics, quantile
+from bench_qwen_api import ChatStream, common_gauges, compare_evidence, make_case, parse_metrics, quantile
 from qwen_cluster import CONFIG, Cluster
 from qwen_service import ROOT, gpu_info
 
@@ -137,8 +137,11 @@ async def collect_metrics(client, manifest, *, detailed=False):
             response = await client.get(node["url"] + "/metrics")
             response.raise_for_status()
             values, buckets = parse_metrics(response.text)
-            return node["name"], (values, buckets) if detailed else {
-                name: values[f"vllm:{name}"] for name in METRICS if f"vllm:{name}" in values
+            return node["name"], (values, buckets) if detailed else common_gauges(values) | {
+                name: values[f"vllm:{name}"] for name in METRICS[3:] if f"vllm:{name}" in values
+            } | {
+                name: value for name, value in values.items()
+                if name.startswith("sglang:") and name.endswith("_total")
             }
         except httpx.HTTPError:
             return node["name"], ({}, {}) if detailed else {}
@@ -164,7 +167,8 @@ async def sample(cluster, manifest, backend, stop, output, *, check=None, utiliz
         for name, values in (await collect_metrics(backend, manifest)).items():
             row = peak.setdefault("backends", {}).setdefault(name, {})
             for metric in METRICS[:3]:
-                row[metric] = max(row.get(metric, 0), values.get(metric, 0))
+                if metric in values:
+                    row[metric] = max(row.get(metric, 0), values[metric])
         try:
             await asyncio.wait_for(stop.wait(), 1)
         except TimeoutError:

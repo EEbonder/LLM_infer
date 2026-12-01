@@ -9,7 +9,7 @@ import httpx
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from bench_qwen_api import ChatStream, request
+from bench_qwen_api import ChatStream, common_gauges, parse_metrics, request
 from bench_qwen_dsh import summarize_turns
 from bench_qwen_workload import decision_ledger, samples, validate_budget, validate_delivery
 
@@ -19,6 +19,28 @@ def event(**fields):
 
 
 class StreamTests(unittest.TestCase):
+    def test_sglang_metrics_keep_native_names_and_missing_gauges(self):
+        values, _ = parse_metrics(
+            'sglang:num_running_reqs{model_name="qwen"} 2\n'
+            'sglang:mamba_usage{model_name="qwen"} 0.5\n'
+            'sglang:num_retracted_requests_total{model_name="qwen"} 1'
+        )
+        self.assertEqual(common_gauges(values), {"num_requests_running": 2})
+        self.assertEqual(values["sglang:num_retracted_requests_total"], 1)
+
+    def test_sglang_usage_reports_reasoning_at_top_level(self):
+        stream = ChatStream()
+        stream.feed(event(usage={"prompt_tokens": 31, "completion_tokens": 12, "reasoning_tokens": 5}))
+        self.assertEqual(stream.stats(perf_counter() - 1)["answer_tokens"], 7)
+
+    def test_sglang_speculative_metrics_chunk_is_not_a_generated_chunk(self):
+        stream = ChatStream()
+        details = {"spec_num_proposed_drafts": 12, "spec_num_correct_drafts": 5, "spec_verify_ct": 4}
+        stream.feed(event(choices=[], sglext={"spec_tokens_details": details}))
+        stats = stream.stats(perf_counter() - 1)
+        self.assertEqual(stats["sglang_speculative"], details)
+        self.assertEqual(stats["sse_chunks"], 0)
+
     def test_counts_reasoning_budget_and_sse_pause(self):
         stream = ChatStream()
         start = perf_counter()

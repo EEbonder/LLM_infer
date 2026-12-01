@@ -207,7 +207,7 @@ class Service:
             raise ValueError(f"找不到模型配置 {model}")
         executable = engine_executable(self.cfg)
         if not executable.is_file() or not os.access(executable, os.X_OK):
-            raise ValueError(f"找不到可执行的 vLLM {executable}")
+            raise ValueError(f"找不到推理引擎入口 {executable}")
         indices = service["gpus"]
         devices = gpu_info()
         if len(set(indices)) != len(indices) or len(indices) != engine["tensor-parallel-size"]:
@@ -325,6 +325,9 @@ def run_engine(snapshot):
     executable = engine_executable(run["config"])
     if run["config"]["service"].get("engine-executable"):
         env["PATH"] = os.pathsep.join(filter(None, (str(executable.parent), env.get("PATH"))))
+    if run["config"]["service"].get("backend") == "sglang":
+        launcher = ROOT / "scripts/bench_qwen_engines.py"
+        os.execve(executable, [str(executable), "-B", str(launcher), "_sglang", snapshot], env)
     command = [str(executable), "serve", run["model"], "--config", run["native"]]
     for entry in middleware:
         command.extend(("--middleware", entry))

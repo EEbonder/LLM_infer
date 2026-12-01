@@ -33,6 +33,15 @@ TP4 Graph 将满窗口冷 TTFT 降至 48.03 秒，需四张卡。日常保留 TP
 [单用户完整对照](experiments/inference-optimization.md#单用户-turbo-性能上限) ·
 [本轮 JSONL](experiments/single-user-turbo-20261123.jsonl)
 
+## Qwen 四卡引擎对照
+
+同一组 A100、权重和请求下，TP4 的 8K 输入、2K 输出冷测中位数为 vLLM 112.64 tokens/s，
+SGLang 92.94 tokens/s。近 256K 冷 TTFT 分别为 48.14 和 48.34 秒。SGLang 0.5.19 保留两位
+内部预算，名义满窗请求少生成两个 tokens。共享日常继续用 vLLM TP2×2，双副本长短混跑时
+短任务首字更早，满载取消已通过。SGLang TP4 MTP3 是单用户加速实验档，8K 冷解码中位数
+208.15 tokens/s，128K 冷 TPOT 5.61 ms，三子 Agent 和 128K Fork 均通过。
+[环境、配对实测与复现](experiments/qwen-engine-comparison.md) · [本轮 335 行 JSONL](experiments/qwen-engine-comparison-20261130.jsonl)
+
 ## Qwen 百万上下文
 
 独立 TP4 YaRN 实例覆盖 256K、512K、768K、900K 和满窗口。满窗口实测为 999,744 输入和 256

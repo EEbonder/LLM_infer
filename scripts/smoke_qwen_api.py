@@ -42,6 +42,8 @@ def events(client, body):
 
 
 async def check_scheduler(cfg):
+    from bench_qwen_api import common_gauges, parse_metrics
+
     engine = cfg["engine"]
     active = engine["max-num-seqs"]
     capacity = engine["max-num-queued-reqs"]
@@ -67,16 +69,27 @@ async def check_scheduler(cfg):
                         output_events[index] += 1
 
         async def wait_counts(running, waiting):
-            async with asyncio.timeout(35):
-                while True:
-                    result = await client.get("/metrics")
-                    lines = result.text.splitlines()
-                    counts = [sum(float(line.rsplit(None, 1)[1]) for line in lines
-                                  if line.startswith(f"vllm:num_requests_{key}{{"))
-                              for key in ("running", "waiting")]
-                    if counts == [running, waiting]:
-                        return
-                    await asyncio.sleep(0.2)
+            counts = None
+            try:
+                async with asyncio.timeout(35):
+                    while True:
+                        if cfg["service"].get("backend") == "sglang":
+                            result = await client.get("/v1/loads", params={"include": "core"})
+                            result.raise_for_status()
+                            loads = result.json()["loads"]
+                            counts = [sum(row[f"num_{key}_reqs"] for row in loads)
+                                      for key in ("running", "waiting")]
+                        else:
+                            result = await client.get("/metrics")
+                            result.raise_for_status()
+                            values, _ = parse_metrics(result.text, include_histograms=False)
+                            peaks = common_gauges(values)
+                            counts = [peaks.get(f"num_requests_{key}") for key in ("running", "waiting")]
+                        if counts == [running, waiting]:
+                            return
+                        await asyncio.sleep(0.2)
+            except TimeoutError:
+                raise AssertionError(f"期望运行/排队 {running}/{waiting}，最后观察到 {counts}") from None
 
         async def cancel(task):
             task.cancel()

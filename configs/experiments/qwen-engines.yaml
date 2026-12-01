@@ -1,0 +1,133 @@
+# Qwen 引擎比较共用这些用例。容量按实际 usage 验收。
+sglang-python: /mnt/data2/yxj/conda/envs/sglang/bin/python
+sglang-host-toolchain: /mnt/data2/yxj/.local/share/llm-infer/venvs/deepseek-v41-sm80/host-toolchain/bin
+ports: {direct: 18261, worker: 18262, gateway: 18264}
+startup-timeout: 1200
+case-timeout: 1200
+profiles:
+  tp4: {gpus: [0, 1, 2, 3], suites: [protocol, speed, repeat-speed, native, boundary, native-aligned, mixed, delivery, agent, admission]}
+  tp2x2: {workers: [[0, 1], [2, 3]], suites: [shared]}
+  tp4-shared: {workers: [[0, 1, 2, 3]], suites: [shared]}
+  tp4-1m: {gpus: [0, 1, 2, 3], million: true, suites: [million]}
+  tp4-eager: {gpus: [0, 1, 2, 3], graph: eager, suites: [speed, native-window, mixed-window]}
+  tp4-mtp3: {gpus: [0, 1, 2, 3], draft: 3, suites: [speed, spec, concurrent, protocol, spec-mixed, mtp-agent]}
+  tp4-mtp3-mixed-chunk: {gpus: [0, 1, 2, 3], draft: 3, mixed-chunk: true, suites: [spec-mixed]}
+  tp2: {gpus: [0, 1], suites: [protocol, speed, legacy-speed, native, mixed, admission]}
+  tp2-eager: {gpus: [0, 1], graph: eager, suites: [speed, legacy-speed, native-window, mixed-window]}
+  tp2-prefill-graph: {gpus: [0, 1], graph: piecewise, suites: [speed, legacy-speed, native-window, mixed-window]}
+  tp2-prefill832: {gpus: [0, 1], chunk: 832, suites: [mixed-window]}
+  tp2-mtp3: {gpus: [0, 1], draft: 3, suites: [speed, legacy-speed, spec, spec-mixed]}
+  tp2-mtp1: {gpus: [0, 1], draft: 1, suites: [speed, legacy-speed, spec-window]}
+  tp2-mtp5: {gpus: [0, 1], draft: 5, suites: [speed, legacy-speed, spec-window]}
+  tp2-eager-mtp3: {gpus: [0, 1], graph: eager, draft: 3, suites: [speed, legacy-speed, spec-window]}
+  tp1: {gpus: [0], suites: [speed, native-window]}
+  tp1-mem80: {gpus: [0], sglang-mem: 0.80, suites: [native-window, native-aligned]}
+
+suites:
+  protocol:
+    chat: {kind: smoke}
+  admission:
+    queue-drain: {kind: scheduler}
+  speed:
+    decode-8k: &decode8k
+      args: [--group, '8192', --output-tokens, '2048', --full-output, --warm, --repeats, '3']
+  repeat-speed:
+    decode-8k-clean: *decode8k
+  legacy-speed:
+    decode-512: {args: [--group, '8192', --output-tokens, '512', --full-output, --warm]}
+  native-window:
+    native-window: {args: [--group, '261888', --full-output, --warm]}
+  native:
+    native-window: {args: [--group, '261888', --full-output, --warm]}
+    native-long: {args: [--group, '245760', --output-tokens, '16384', --full-output, --warm]}
+    native-mid: {args: [--group, '32768', --group, '131072', --output-tokens, '4096', --full-output]}
+    native-192k: {args: [--group, '196608', --output-tokens, '8192', --full-output]}
+  boundary:
+    cache-boundary: {args: [--group, '8193', --output-tokens, '256', --full-output, --warm]}
+  native-aligned:
+    aligned-window: {args: [--group, '261886', --output-tokens, '256', --full-output, --warm]}
+  concurrent:
+    short-batches:
+      args: [--group, '8192', --group, '8192,8192', --group, '8192,8192,8192,8192',
+             --output-tokens, '1024', --full-output]
+  mixed:
+    short-batches:
+      args: [--group, '8192', --group, '8192,8192', --group, '8192,8192,8192,8192',
+             --output-tokens, '1024', --full-output]
+    mixed-delayed:
+      args: [--group, '131072,32768,32768,32768', --long-after-short, --output-tokens, '2048', --full-output, --warm]
+    mixed-window:
+      args: [--group, '261888,32768,32768,32768', --full-output, --output-tokens, '512', --warm]
+    mixed-window-delayed:
+      args: [--group, '261888,32768,32768,32768', --long-after-short, --full-output, --output-tokens, '512', --warm]
+  mixed-window:
+    mixed-window:
+      args: [--group, '131072,32768,32768,32768', --group, '261888,32768,32768,32768',
+             --full-output, --output-tokens, '512', --warm]
+  spec:
+    spec-mid: {args: [--group, '32768', --group, '131072', --output-tokens, '4096', --full-output]}
+    spec-window: {args: [--group, '261882', --full-output]}
+  spec-window:
+    spec-window: {args: [--group, '261882', --full-output]}
+  spec-mixed:
+    spec-mixed:
+      args: [--group, '261626,32768,32768,32768', --output-tokens, '512', --full-output, --warm]
+  delivery:
+    script8: {args: [--task, script8]}
+    inventory32: {args: [--task, inventory32]}
+    modules64: {args: [--task, modules64, --repeats, '2']}
+    audit128: {args: [--task, audit128]}
+    synthesis192: {args: [--task, synthesis192-extended, --repeats, '2']}
+    handover240: {args: [--task, handover240-detailed]}
+  agent:
+    agent-one: {kind: dsh, args: [--children, '1']}
+    agent-three: &three-agent {kind: dsh, args: [--children, '3']}
+    fork32: {kind: dsh, args: [--children, '3', --fork-history, '32768']}
+    fork128: &fork128 {kind: dsh, args: [--children, '3', --fork-history, '131072']}
+    compact: {kind: dsh, args: [--children, '2', --compact]}
+  mtp-agent:
+    agent-three: *three-agent
+    fork128: *fork128
+  million:
+    chat: {kind: smoke}
+    million-window:
+      timeout: 3600
+      args: [--group, '261888', --group, '524288', --group, '786432', --group, '900000', --group, '999744',
+             --full-output, --warm]
+    million-128k: {args: [--group, '131072', --output-tokens, '8192', --full-output]}
+    million-16k: {timeout: 2400, args: [--group, '983616', --output-tokens, '16384', --full-output, --warm]}
+    million-ledger:
+      timeout: 2400
+      args: [--group, '983616', --output-tokens, '16384', --linked-ledger, --reasoning-effort, medium, --warm]
+    modules64: {args: [--task, modules64, --repeats, '2']}
+    synthesis192: {args: [--task, synthesis192-extended, --repeats, '2']}
+    synthesis-near: {args: [--task, synthesis192-extended, --group, '983616']}
+    long-agent: {kind: dsh, timeout: 2820, args: [--children, '2', --long-session]}
+  shared:
+    gateway-chat: {kind: gateway-smoke}
+    responses: {kind: gateway-smoke, args: [--responses]}
+    single: {kind: multi}
+    ordinary4: {kind: multi}
+    ordinary6: {kind: multi}
+    agent6: {kind: multi}
+    burst10: {kind: multi}
+    burst15: {kind: multi}
+    long-mix: {kind: multi}
+    rounds: {kind: multi}
+    A-ordinary4: {kind: workload}
+    B-ordinary6: {kind: workload}
+    A-sustained4: {kind: workload}
+    B-sustained6: {kind: workload}
+    C-extended4: {kind: workload}
+    D-mixed6: {kind: workload}
+    E-agent6: {kind: workload}
+    topology-A-ordinary6: {kind: workload}
+    topology-B-sustained6: {kind: workload}
+    topology-C-extended4: {kind: workload}
+    topology-256k-check: {kind: workload}
+    turbo-agent1: {kind: workload}
+    turbo-agent3: {kind: workload}
+    turbo-fork32: {kind: workload}
+    turbo-mix: {kind: workload}
+    dsh-compaction: {kind: workload}
+    cancellation: {kind: workload}

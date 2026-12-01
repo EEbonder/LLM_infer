@@ -477,4 +477,5 @@ try { codex --profile qwen-remote } finally { Remove-Item Env:QWEN_REMOTE_API_KE
 ## 实验与基准
 
 [实验总览](docs/experiments.md) 汇总推荐配置、实测结果及待验证事项，并索引详细报告与原始数据。
+[Qwen 四卡引擎对照](docs/experiments/qwen-engine-comparison.md) 记录 vLLM 与 SGLang 的隔离环境、实验矩阵和复现命令。
 [配置归档](configs/archive/README.md) 保存复现实验所需的历史参数。
