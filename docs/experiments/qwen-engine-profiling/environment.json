@@ -1,0 +1,144 @@
+{
+  "run_id": "qwen-engine-profiling-20261201.DAQEy2",
+  "recorded_at": "2026-12-01T13:08:19.936107+08:00",
+  "base_commit": "1c7c58c8c97d5cc048146c35355ce0dad4eedff2",
+  "model": {
+    "name": "Qwen3.8-27B-FP8",
+    "weights_total_bytes": 30866866928,
+    "model_hashes_sha256": {
+      "config.json": "74227dd615bf1ea975aa676bdf355a0379858c12f394b5365cd9dfa5fc2c70bc",
+      "generation_config.json": "e70c136c1b78ddc1fb0905bac8e733a4dc448d4f852a5dd75143fffc70be550e",
+      "model.safetensors.index.json": "f0838c766951bdfe76d6afbdb2771a8f67aaa2231dedb3d33cebd817729843a2",
+      "tokenizer.json": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+      "chat_template.jinja": "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375"
+    },
+    "checkpoint_mtp_tensors": 22,
+    "layer_counts": {
+      "full_attention": 16,
+      "linear_attention": 48
+    },
+    "shapes": {
+      "hidden_size": 5120,
+      "num_attention_heads": 24,
+      "num_key_value_heads": 4,
+      "head_dim": 256,
+      "linear_num_key_heads": 16,
+      "linear_num_value_heads": 48,
+      "linear_key_head_dim": 128,
+      "linear_value_head_dim": 128,
+      "mtp_num_hidden_layers": 1,
+      "max_position_embeddings": 262144
+    },
+    "weights_precision": "FP8",
+    "runtime_dtype": "BF16",
+    "attention_kv_dtype": "BF16",
+    "recurrent_ssm_state_dtype_configured": "FP32"
+  },
+  "gpus": [
+    {
+      "index": "0",
+      "name": "NVIDIA A100-SXM4-80GB",
+      "pci_bus_id": "00000000:0B:00.0",
+      "memory_total_mib": "81920",
+      "compute_cap": "8.0",
+      "driver": "580.82.07",
+      "clock_max_sm_mhz": "1410",
+      "clock_max_memory_mhz": "1593"
+    },
+    {
+      "index": "1",
+      "name": "NVIDIA A100-SXM4-80GB",
+      "pci_bus_id": "00000000:10:00.0",
+      "memory_total_mib": "81920",
+      "compute_cap": "8.0",
+      "driver": "580.82.07",
+      "clock_max_sm_mhz": "1410",
+      "clock_max_memory_mhz": "1593"
+    },
+    {
+      "index": "2",
+      "name": "NVIDIA A100-SXM4-80GB",
+      "pci_bus_id": "00000000:48:00.0",
+      "memory_total_mib": "81920",
+      "compute_cap": "8.0",
+      "driver": "580.82.07",
+      "clock_max_sm_mhz": "1410",
+      "clock_max_memory_mhz": "1593"
+    },
+    {
+      "index": "3",
+      "name": "NVIDIA A100-SXM4-80GB",
+      "pci_bus_id": "00000000:4E:00.0",
+      "memory_total_mib": "81920",
+      "compute_cap": "8.0",
+      "driver": "580.82.07",
+      "clock_max_sm_mhz": "1410",
+      "clock_max_memory_mhz": "1593"
+    }
+  ],
+  "gpu_map": {
+    "1": [
+      0
+    ],
+    "2": [
+      0,
+      1
+    ],
+    "4": [
+      0,
+      1,
+      2,
+      3
+    ]
+  },
+  "gpu0_to_gpu3_topology": "NV12 for all distinct pairs; CPU/NUMA node 0",
+  "engine": {
+    "vllm": {
+      "python": "3.12.16",
+      "dependencies": {
+        "vllm": "0.34.0",
+        "torch": "2.14.0",
+        "transformers": "5.22.2",
+        "triton": "3.8.0",
+        "flashinfer-python": "0.7.3",
+        "nvidia-nccl-cu13": "2.30.7"
+      },
+      "entry": "/mnt/data2/yxj/conda/envs/infer/lib/python3.12/site-packages/vllm/__init__.py",
+      "torch_cuda": "13.0",
+      "torch_commit": "08187d9e0fba026dc8217405802ab5381dc88d90",
+      "source_commit": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
+      "interpreter": "/mnt/data2/yxj/conda/envs/infer/bin/python"
+    },
+    "sglang": {
+      "python": "3.12.16",
+      "dependencies": {
+        "sglang": "0.5.19",
+        "torch": "2.13.0",
+        "transformers": "5.12.1",
+        "triton": "3.7.1",
+        "flashinfer-python": "0.6.18",
+        "nvidia-nccl-cu13": "2.29.7"
+      },
+      "entry": "/mnt/data2/yxj/conda/envs/sglang/lib/python3.12/site-packages/sglang/__init__.py",
+      "torch_cuda": "13.0",
+      "torch_commit": "cf30153c4c131c8164ee7798e5022d810682e2cb",
+      "source_commit": "0bcd822377da7b5718e674eaf9c870d349424dd1",
+      "interpreter": "/mnt/data2/yxj/conda/envs/sglang/bin/python"
+    }
+  },
+  "cuda_toolkit": "13.0.88",
+  "nsight_systems": "2025.3.2.474",
+  "nsight_compute": "2025.3.1.0",
+  "ncu_probe": "ERR_NVGPUCTRPERM (device 0)",
+  "nvlink_counter": "nvidia-smi nvlink --getthroughput d, payload KiB",
+  "method": {
+    "context_limit": 262144,
+    "temperature": 0,
+    "prefix_cache": "enabled, unique salt, verified zero hit",
+    "format": "SSE /v1/completions, pretokenized input array",
+    "prompt_digest": "SHA-256 of compact JSON array of raw integer token IDs",
+    "forced_length": "ignore_eos=true, min_tokens=max_tokens",
+    "correctness": "three markers from start, middle and end of archived context",
+    "status": "native mature settings; relevant differences recorded with each launch"
+  }
+}

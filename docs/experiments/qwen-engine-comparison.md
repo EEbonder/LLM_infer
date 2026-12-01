@@ -288,6 +288,11 @@ SGLang 记录到两个子 Agent 和最多三条 SDK 流。发布编号、交接�
 
 ## CUDA Graph、张量并行与推测解码
 
+后续算子级复测复现了本节默认路径的四卡 Decode 排序，并核实该环境中的 SGLang 自定义
+归约曾因 CUDA driver 链接失败回退到 NCCL。实验配置恢复自定义归约时，8K/512 的排序发生
+变化。长上下文 MTP 的底层分析也在同一报告中补充。
+ [算子路径及通信、Attention 消融](qwen-engine-profiling.md)
+
 SGLang TP4 的 8K 输入、2K 输出冷测中，Eager 和 Decode Graph 各三条且全部达标。
 Eager 冷 TPOT 中位数为 84.874 ms，三次范围 84.753–85.576 ms。Decode Graph 中位数为
 10.760 ms，解码速率由 11.78 提升到 92.94 tokens/s。两组各自重放三次，8,192 输入仍无前缀命中。

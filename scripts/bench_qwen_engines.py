@@ -18,7 +18,7 @@ import yaml
 from qwen_cluster import CONFIG as CLUSTER_CONFIG, Cluster, locked
 from qwen_service import (
     LONG_OVERLAY, ROOT, TMUX, Service, api_key, base_url, check_api,
-    compute_processes, gpu_info, load_config, model_name,
+    compute_processes, gpu_info, load_config, model_name, process_tree,
 )
 
 
@@ -56,6 +56,8 @@ def sglang_args(cfg: dict, model_path: str) -> list[str]:
     switches = [
         "--enable-cache-report", "--enable-metrics",
     ]
+    if engine.get("disable-custom-all-reduce"):
+        switches.append("--disable-custom-all-reduce")
     if native.get("mixed-chunk", not spec):
         switches.append("--enable-mixed-chunk")
     return [arg for k, v in flags.items() for arg in (f"--{k}", str(v))] + switches
@@ -143,6 +145,31 @@ def wait_ready(service: Service, timeout: int):
     raise RuntimeError(f"{service.name} 未就绪，检查该实验实例日志")
 
 
+def stop_direct(service: Service):
+    if service.cfg["service"].get("backend") != "sglang" or not service.running():
+        service.stop()
+        return
+    pane = subprocess.run(TMUX + ["list-panes", "-t", service.target, "-F", "#{pane_pid}"],
+                          capture_output=True, text=True, check=True)
+    pid = int(pane.stdout.strip())
+    workers = process_tree(pid)
+    # 只通知 API 父进程，让 SGLang 排空并关闭 worker。终端 Ctrl+C 会同时中断子进程。
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = monotonic() + 100
+    while monotonic() < deadline:
+        if not service.running() and not workers.intersection(pid for _, pid, _ in compute_processes()):
+            run = service.last_run()
+            run["stopped"] = True
+            service.save_run(run)
+            print(f"{service.name} 已停止，推理进程已释放 GPU", flush=True)
+            return
+        sleep(0.5)
+    raise RuntimeError(f"{service.name} 尚未释放 GPU，检查实验日志")
+
+
 @contextmanager
 def direct(cfg: dict, timeout: int):
     service = Service(cfg)
@@ -167,7 +194,7 @@ def direct(cfg: dict, timeout: int):
     finally:
         if owned:
             with locked(lock):
-                service.stop()
+                stop_direct(service)
 
 
 @contextmanager

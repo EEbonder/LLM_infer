@@ -85,6 +85,29 @@ class StreamTests(unittest.TestCase):
         self.assertNotIn("DELIVERY_COMPLETE", json.dumps(row))
         self.assertNotIn("answer", row)
 
+    def test_same_token_id_payload_and_content_chunk_hook(self):
+        observed = []
+        sse = "\n\n".join([
+            event(choices=[{"text": "{\"route\":\"123\"}"}]),
+            event(choices=[{"text": "", "finish_reason": "length"}]),
+            event(usage={"prompt_tokens": 2, "completion_tokens": 12}),
+            "data: [DONE]",
+        ])
+
+        def respond(req):
+            self.assertEqual(req.url.path, "/v1/completions")
+            payload = json.loads(req.content)
+            self.assertEqual((payload["prompt"], payload["seed"], payload["cache_salt"]), ([9, 4], 1947, "salt"))
+            self.assertNotIn("messages", payload)
+            return httpx.Response(200, text=sse)
+
+        client = httpx.Client(base_url="http://127.0.0.1", transport=httpx.MockTransport(respond))
+        with patch("bench_qwen_api.api_client", return_value=client):
+            row = request({"engine": {"served-model-name": ["test-model"]}}, ([], {"route": "123"}, "salt"),
+                          prompt_token_ids=[9, 4], sampling_seed=1947, on_chunk=observed.append)
+        self.assertEqual(observed, [1])
+        self.assertEqual((row["done"], row["evidence"], row["input"], row["output"]), (True, True, 2, 12))
+
 
 class WorkloadTests(unittest.TestCase):
     def test_turn_summary_counts_all_requests_and_reports_usage_coverage(self):

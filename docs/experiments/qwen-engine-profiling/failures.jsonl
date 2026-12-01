@@ -1,0 +1,5 @@
+{"phase":"hardware-preflight","backend":null,"profile":"ncu-device0-probe","status":"blocked","error":"ERR_NVGPUCTRPERM","raw_ref":"ncu-permission.log","result":"Nsight Compute 硬件计数缺失，Nsight Systems 与 NVLink 端点计数可用"}
+{"phase":"core-service-stop","backend":"sglang","profile":"tp1","status":"recovered","error":"终端 SIGINT 同时触达子进程，watchdog 进入 coredump 等待，初始停服超过 60 s","raw_ref":"matrix.log","result":"已通过的三个样本保留，父进程 SIGTERM 路径在后续各组验证"}
+{"phase":"trace-cleanup","backend":"vllm","profile":"tp1","status":"recovered","error":"Nsight 生成报告后启动进程先脱离 tmux，旧清理条件遗漏 API 进程","raw_ref":"vllm-tp1-8192/capture.json","result":"按专属启动身份关闭 API，原始 Trace 复用并验证 GPU 释放"}
+{"phase":"trace-multirange","backend":"vllm","profile":"tp4","input_tokens":32768,"status":"recovered","error":"worker 达到轮数自动停采后，API 仍要求调用 stop_profile，下一范围收到 HTTP 409","raw_ref":"trace-matrix.log","result":"显式清理 API 状态，保留 8K 并在补采中完成 32K 与 128K"}
+{"phase":"communication-runtime","backend":"sglang","profile":"tp4","status":"runtime_fallback","error":"sgl_kernel_jit_cuda_ipc 的宿主链接器 cannot find -lcuda","raw_ref":"sglang-tp4-8192/capture.json","result":"默认路径实际走 NCCL，隔离 tp4-custom 成功启用自定义归约"}

@@ -4,6 +4,15 @@ sglang-host-toolchain: /mnt/data2/yxj/.local/share/llm-infer/venvs/deepseek-v41-
 ports: {direct: 18261, worker: 18262, gateway: 18264}
 startup-timeout: 1200
 case-timeout: 1200
+profiling:
+  ports: {benchmark: 18420, trace: 18421}
+  sglang-cuda-link-dir: /usr/lib/x86_64-linux-gnu
+  repeats: 3
+  seeds: [1947, 1948, 1949, 1950, 1951, 1952]
+  warmup-tokens: 32
+  pure-scaling: {input: 8192, output: 2048}
+  speculative: {inputs: [8192, 32768, 131072], output: 4096}
+  ablations: {inputs: [8192, 131072], output: 512}
 profiles:
   tp4: {gpus: [0, 1, 2, 3], suites: [protocol, speed, repeat-speed, native, boundary, native-aligned, mixed, delivery, agent, admission]}
   tp2x2: {workers: [[0, 1], [2, 3]], suites: [shared]}

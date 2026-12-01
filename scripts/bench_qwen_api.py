@@ -288,7 +288,7 @@ class ChatStream:
             for choice in event.get("choices", []):
                 self.finish_reason = choice.get("finish_reason") or self.finish_reason
                 delta = choice.get("delta") or {}
-                content = delta.get("content")
+                content = choice.get("text") or delta.get("content")
                 if content:
                     self.parts.append(content)
                 calls = delta.get("tool_calls") or []
@@ -341,7 +341,8 @@ class ChatStream:
 
 
 def request(cfg, case, *, wait=None, fill_output=False, output_tokens=256, epoch=None,
-            first_token=None, wait_for=(), effort=None, quality_check=None):
+            first_token=None, wait_for=(), effort=None, quality_check=None, prompt_token_ids=None,
+            sampling_seed=None, on_chunk=None):
     messages, expected, salt = case
     if wait:
         wait.wait()
@@ -354,26 +355,36 @@ def request(cfg, case, *, wait=None, fill_output=False, output_tokens=256, epoch
     try:
         with api_client(cfg) as client:
             body = {
-                "model": model_name(cfg), "messages": messages, "cache_salt": salt,
+                "model": model_name(cfg), "cache_salt": salt,
                 "stream": True, "stream_options": {"include_usage": True},
                 "max_tokens": output_tokens, "temperature": 0,
-                "chat_template_kwargs": {"enable_thinking": effort is not None},
             }
-            if effort:
-                body["chat_template_kwargs"]["reasoning_effort"] = effort
+            endpoint = "/v1/chat/completions"
+            if prompt_token_ids is None:
+                body.update(messages=messages, chat_template_kwargs={"enable_thinking": effort is not None})
+                if effort:
+                    body["chat_template_kwargs"]["reasoning_effort"] = effort
+            else:
+                endpoint = "/v1/completions"
+                body["prompt"] = prompt_token_ids
+            if sampling_seed is not None:
+                body["seed"] = sampling_seed
             if fill_output:
                 body.update(min_tokens=output_tokens, ignore_eos=True)
             if cfg["engine"].get("speculative-config") and cfg["service"].get("backend") == "sglang":
                 body["return_spec_tokens_details"] = True
-            with client.stream("POST", "/v1/chat/completions", json=body) as stream:
+            with client.stream("POST", endpoint, json=body) as stream:
                 status = stream.status_code
                 if status != 200:
                     error = f"http_{status}"
                 else:
                     for line in stream.iter_lines():
+                        previous = flow.last
                         flow.feed(line)
                         if first_token is not None and flow.first is not None:
                             first_token.set()
+                        if on_chunk is not None and flow.last != previous:
+                            on_chunk(len(flow.gaps) + 1)
     except (httpx.HTTPError, ValueError) as exc:
         error = type(exc).__name__
     evidence = compare_evidence(flow.answer, expected)
@@ -387,7 +398,7 @@ def request(cfg, case, *, wait=None, fill_output=False, output_tokens=256, epoch
 
 
 def run_group(cfg, cases, fill_output=False, budgets=None, long_after_short=False, *, effort=None,
-              quality_check=None):
+              quality_check=None, prompt_token_ids=None, sampling_seed=None):
     done = Event()
     peak_memory = {}
     peak_metrics = {}
@@ -423,6 +434,8 @@ def run_group(cfg, cases, fill_output=False, budgets=None, long_after_short=Fals
                         output_tokens=budgets[i], epoch=start, first_token=ready[i],
                         wait_for=ready[1:] if long_after_short and i == 0 else (), effort=effort,
                         quality_check=quality_check,
+                        prompt_token_ids=prompt_token_ids[i] if prompt_token_ids is not None else None,
+                        sampling_seed=sampling_seed,
                     )
                     for i, case in enumerate(cases)
                 ]

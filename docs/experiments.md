@@ -42,6 +42,20 @@ SGLang 92.94 tokens/s。近 256K 冷 TTFT 分别为 48.14 和 48.34 秒。SGLang
 208.15 tokens/s，128K 冷 TPOT 5.61 ms，三子 Agent 和 128K Fork 均通过。
 [环境、配对实测与复现](experiments/qwen-engine-comparison.md) · [本轮 335 行 JSONL](experiments/qwen-engine-comparison-20261130.jsonl)
 
+## Qwen 引擎算子级剖析
+
+8K 输入、2K 输出复测中，TP4 默认路径为 vLLM 112.71、SGLang 92.70 tokens/s。通信消融
+确认本机 SGLang 的 CUDA IPC JIT 曾因 `-lcuda` 链接失败回退至 NCCL。恢复自定义归约后，
+8K 输入、512 输出的中位 TPOT 从 10.75 降到 8.11 ms/token。相同测试中 vLLM 的默认
+自定义归约为 8.86 ms/token，切到 NCCL 后为 11.13 ms/token。
+
+128K 输入、4096 输出的 TP4 MTP3，vLLM 和 SGLang 的默认后端分别为 33.00 和
+5.36 ms/token。实际接受率都约为 83%。两边都实际重放了宽度为 4 的验证图，主要差异
+集中在 vLLM 的 FA2 Verify 及 Draft Extend。vLLM 切换 Triton 后，同组实测 E2E 从
+153.84 降到 65.76 秒，SGLang FlashInfer 为 40.71 秒。Nsight Systems 有完整 Rank 和内核
+证据，Nsight Compute 硬件计数受权限限制。
+ [算子级报告、消融和复现](experiments/qwen-engine-profiling.md) · [数据清单](experiments/qwen-engine-profiling/manifest.json)
+
 ## Qwen 百万上下文
 
 独立 TP4 YaRN 实例覆盖 256K、512K、768K、900K 和满窗口。满窗口实测为 999,744 输入和 256
